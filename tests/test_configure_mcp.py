@@ -22,6 +22,7 @@ def setup(tmp_path, monkeypatch):
         "CLAUDE_CONFIG_DIR",
         "PI_CODING_AGENT_DIR",
         "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
         "PARALLEL_API_KEY",
@@ -68,34 +69,158 @@ def test_oauth_key_shared_preserving_unrelated_config_and_skip_until_force(setup
     claude.write_text('{"projects": {"one": {}}, "mcpServers": {"other": {"command": "example"}}}')
     codex = setup.home / ".codex" / "config.toml"
     codex.parent.mkdir()
-    codex.write_text('# keep this comment\nmodel = "other"\n[mcp_servers.other]\ncommand = "example"\n')
+    codex.write_text(
+        '# keep this comment\nmodel = "other"\nmcp_oauth_credentials_store = "file"\n'
+        '[mcp_servers.other]\ncommand = "example"\n'
+    )
+    claude_store = setup.home / ".claude/.credentials.json"
+    claude_store.parent.mkdir()
+    other = {"mcpOAuth": {"other|hash": {"accessToken": "other-key"}}, "claudeAiOauth": {"accessToken": "local-key"}}
+    claude_store.write_text(json.dumps(other))
+    codex_store = codex.with_name(".credentials.json")
     args = ["configure-mcp", "codex", "claude", "codex"]
     result = setup.run(main, args)
     assert result.exit_code == 0, result.output
     setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - codex claude")
     assert "fixture-mcp-key" not in result.output
-    auth = {"Authorization": "Bearer fixture-mcp-key"}
     claude_data = json.loads(claude.read_text())
     assert claude_data["projects"] == {"one": {}}
     assert claude_data["mcpServers"]["other"] == {"command": "example"}
-    assert claude_data["mcpServers"]["parallel"] == {"url": mcp.MCP_URL, "type": "http", "headers": auth}
+    assert claude_data["mcpServers"]["parallel"] == {"url": mcp.LOGIN_URL, "type": "http"}
     assert "# keep this comment" in codex.read_text()
     codex_data = tomlkit.parse(codex.read_text()).unwrap()
     assert codex_data["model"] == "other"
+    assert codex_data["mcp_oauth_credentials_store"] == "file"
     assert codex_data["mcp_servers"]["other"] == {"command": "example"}
-    assert codex_data["mcp_servers"]["parallel"] == {"url": mcp.MCP_URL, "http_headers": auth}
-    before = (claude.read_bytes(), codex.read_bytes())
+    assert codex_data["mcp_servers"]["parallel"] == {"url": mcp.LOGIN_URL}
+    claude_state = json.loads(claude_store.read_text())
+    assert claude_state["claudeAiOauth"] == other["claudeAiOauth"]
+    assert claude_state["mcpOAuth"]["other|hash"] == other["mcpOAuth"]["other|hash"]
+    assert claude_state["mcpOAuth"]["parallel|5b7bc15bc6d63a24"] == {
+        "serverName": "parallel",
+        "serverUrl": mcp.LOGIN_URL,
+        "accessToken": "fixture-mcp-key",
+    }
+    assert json.loads(codex_store.read_text()) == {
+        "parallel|beb12ae80b79ec1d": {
+            "server_name": "parallel",
+            "server_url": mcp.LOGIN_URL,
+            "client_id": "parallel-cli",
+            "access_token": "fixture-mcp-key",
+        }
+    }
+    paths = (claude, codex, claude_store, codex_store)
+    before = tuple(path.read_bytes() for path in paths)
     result = setup.run(main, args)
     assert result.exit_code == 0
     assert result.output.count("already configured") == 2
-    assert (claude.read_bytes(), codex.read_bytes()) == before
+    assert tuple(path.read_bytes() for path in paths) == before
     setup.control.assert_called_once()
     setup.mint.assert_called_once()
+    codex_state = json.loads(codex_store.read_text())
+    codex_state["legacy-parallel"] = {**next(iter(codex_state.values())), "access_token": "prior-codex-key"}
+    codex_state["unrelated"] = {**codex_state["legacy-parallel"], "server_name": "other"}
+    codex_store.write_text(json.dumps(codex_state))
     setup.mint.return_value = "replacement-key"
     result = setup.run(main, [*args, "--force"])
     assert result.exit_code == 0, result.output
     assert setup.mint.call_count == 2
-    assert "replacement-key" in claude.read_text()
+    assert "replacement-key" not in result.output
+    assert "replacement-key" not in claude.read_text()
+    assert "replacement-key" in claude_store.read_text()
+    assert "replacement-key" in codex_store.read_text()
+    assert "fixture-mcp-key" not in claude_store.read_text()
+    assert "fixture-mcp-key" not in codex_store.read_text()
+    updated_codex_state = json.loads(codex_store.read_text())
+    assert "legacy-parallel" not in updated_codex_state
+    assert updated_codex_state["unrelated"] == codex_state["unrelated"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "path", "store", "entry_key", "entry"),
+    [
+        (
+            "antigravity",
+            ".gemini/config/mcp_config.json",
+            ".gemini/antigravity-cli/mcp_oauth_tokens.json",
+            mcp.LOGIN_URL,
+            {"token": {"access_token": "fixture-mcp-key", "token_type": "Bearer"}},
+        ),
+        (
+            "pi",
+            ".pi/agent/mcp.json",
+            ".pi/agent/mcp-auth.json",
+            f"mcp__parallel|{mcp.LOGIN_URL}",
+            {"tokens": {"access_token": "fixture-mcp-key", "token_type": "Bearer"}},
+        ),
+        (
+            "opencode",
+            ".config/opencode/opencode.json",
+            ".local/share/opencode/mcp-auth.json",
+            "parallel",
+            {"serverUrl": mcp.LOGIN_URL, "tokens": {"accessToken": "fixture-mcp-key"}},
+        ),
+    ],
+)
+def test_oauth_native_store(setup, monkeypatch, agent, path, store, entry_key, entry):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if name == "agy" else None)
+    credentials_path = setup.home / store
+    credentials_path.parent.mkdir(parents=True)
+    credentials_path.write_text(json.dumps({"other": entry}))
+    credentials_path.chmod(0o644)
+    result = setup.run(main, ["configure-mcp", agent])
+    assert result.exit_code == 0, result.output
+    assert "fixture-mcp-key" not in result.output
+    assert "fixture-mcp-key" not in (setup.home / path).read_text()
+    assert mcp.LOGIN_URL in (setup.home / path).read_text()
+    if agent == "opencode":
+        assert json.loads((setup.home / path).read_text())["mcp"]["servers"]["parallel"] == {
+            "type": "remote",
+            "url": mcp.LOGIN_URL,
+        }
+    assert json.loads(credentials_path.read_text()) == {"other": entry, entry_key: entry}
+    if os.name != "nt":
+        assert credentials_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "mode", ["", 'mcp_oauth_credentials_store = "auto"\n', 'mcp_oauth_credentials_store = "keyring"\n']
+)
+def test_keyring_modes_fall_back_without_minting(setup, monkeypatch, mode):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    config = setup.home / ".codex/config.toml"
+    config.parent.mkdir()
+    config.write_text(mode)
+    result = setup.run(main, ["configure-mcp", "codex", "claude"])
+    assert result.exit_code == 0, result.output
+    assert "codex mcp login parallel" in result.output
+    assert "claude mcp login parallel" in result.output
+    assert config.read_text().startswith(mode)
+    assert mcp.LOGIN_URL in config.read_text()
+    assert not config.with_name(".credentials.json").exists()
+    assert not (setup.home / ".claude/.credentials.json").exists()
+    setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "content", ["{broken", '{"mcpOAuth": []}', '{"mcpOAuth": {"parallel": {"unknown": 1}}}', '{"unrecognized": {}}']
+)
+def test_unrecognized_store_falls_back_and_is_preserved(setup, content):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    store = setup.home / ".claude/.credentials.json"
+    store.parent.mkdir()
+    store.write_text(content)
+    result = setup.run(main, ["configure-mcp", "claude", "--force"])
+    assert result.exit_code == 0, result.output
+    assert "claude mcp login parallel" in result.output
+    assert store.read_text() == content
+    assert mcp.LOGIN_URL in (setup.home / ".claude.json").read_text()
+    setup.mint.assert_not_called()
 
 
 def test_environment_key_overrides_login_and_is_not_copied(setup, monkeypatch):
@@ -128,9 +253,10 @@ def test_mint_failure_uses_agent_oauth(setup):
     result = setup.run(main, ["configure-mcp", "opencode"])
     assert result.exit_code == 0, result.output
     assert "Sign in to Parallel from each agent" in result.output
+    assert "opencode mcp auth parallel" in result.output
     assert "fixture-sensitive-response" not in result.output
     config = json.loads((setup.home / ".config/opencode/opencode.json").read_text())
-    assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote", "oauth": True}
+    assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
 
 
 def test_all_detects_only_installed_agents(setup, monkeypatch):
