@@ -43,7 +43,7 @@ from parallel_web_tools.core import (
     update_monitor,
 )
 
-__version__ = "0.11.4rc1"
+__version__ = "0.11.4"
 
 __all__ = [
     # Auth
