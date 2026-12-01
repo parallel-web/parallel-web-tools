@@ -1,5 +1,6 @@
 """Install the Parallel MCP in user-level coding agent configuration."""
 
+import getpass
 import hashlib
 import json
 import os
@@ -9,8 +10,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -69,20 +71,84 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class MacKeychainItem:
+    service: str
+    account: str
+    keychain: str | None = None
+
+    def _args(self) -> list[str]:
+        return ["-s", self.service, "-a", self.account]
+
+    def read(self) -> str | None:
+        args = ["/usr/bin/security", "find-generic-password", "-w", *self._args()]
+        if self.keychain:
+            args.append(self.keychain)
+        result = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=15)
+        if result.returncode == 44:  # errSecItemNotFound
+            return None
+        if result.returncode:
+            raise OSError("Cannot read the Keychain item")
+        value = result.stdout.strip()
+        # security -w may hex-encode passwords with non-printable bytes.
+        if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", value):
+            return bytes.fromhex(value).decode("utf-8")
+        return value
+
+    def write(self, value: str) -> None:
+        args = ["add-generic-password", "-U", *self._args(), "-w", value]
+        if self.keychain:
+            args.append(self.keychain)
+        command = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in args) + "\n"
+        # security -i takes commands on stdin, with a fixed-size line buffer.
+        if len(command.encode("utf-8")) >= 4096 or "\n" in command[:-1] or "\r" in command:
+            raise ValueError("Cannot safely pass the item to security")
+        result = subprocess.run(
+            ["/usr/bin/security", "-i"], input=command, capture_output=True, encoding="utf-8", timeout=15
+        )
+        if result.returncode:
+            raise OSError("Cannot update the Keychain item")
+
+
+@dataclass(frozen=True)
 class CredentialStore:
     agent: str
     path: Path
     entry_key: str
     fields: frozenset[str]
     section: str | None = None
+    keychain: MacKeychainItem | None = None
+    codex_auto: bool = False
 
     def read(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        try:
-            if not stat.S_ISREG(self.path.lstat().st_mode):
-                raise ValueError("Expected a regular credential file")
-            data = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-        except FileNotFoundError:
-            data = {}
+        if self.keychain:
+            content = self.keychain.read()
+            if content is None:
+                if self.agent == "claude" and os.path.lexists(self.path):
+                    raise ValueError("Claude may be using its file store")
+                if self.agent == "claude":
+                    _default_keychain()
+                if self.codex_auto:
+                    file_store = replace(self, keychain=None)
+                    if file_store.matching_keys(file_store.read()[1]):
+                        raise ValueError("Codex is using its file store for Parallel")
+            data = json.loads(content, object_pairs_hook=_unique_object) if content is not None else {}
+            if self.agent == "codex":
+                if content is None:
+                    return {}, {}
+                tokens = data.get("token_response") if isinstance(data, dict) else None
+                if (
+                    not isinstance(tokens, dict)
+                    or not all(isinstance(tokens.get(field), str) for field in ("access_token", "token_type"))
+                    or data.get("server_name") != "parallel"
+                    or data.get("url") != LOGIN_URL
+                    or not isinstance(data.get("client_id"), str)
+                ):
+                    raise ValueError("Unrecognized Codex Keychain item")
+                return {}, {self.entry_key: data}
+            if isinstance(data, dict) and "keychainOverflow" in data:
+                raise ValueError("Cannot merge a split Claude Keychain item")
+        else:
+            data = self._file_data()
         if not isinstance(data, dict):
             raise ValueError("Expected a credential object")
         if self.section and data and CLAUDE_CREDENTIAL_FIELDS.isdisjoint(data):
@@ -98,12 +164,25 @@ class CredentialStore:
             raise ValueError("Unrecognized Codex credential entry")
         return data, entries
 
+    def _file_data(self) -> dict[str, Any]:
+        try:
+            if not stat.S_ISREG(self.path.lstat().st_mode):
+                raise ValueError("Expected a regular credential file")
+            data = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("Expected a credential object")
+        return data
+
     def writable(self) -> bool:
+        if self.keychain:
+            return True
         parent = next(parent for parent in self.path.resolve().parents if parent.exists())
         return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
 
     def matching_keys(self, entries: dict[str, Any]) -> list[str]:
-        if self.agent != "codex":
+        if self.agent != "codex" or self.keychain:
             return [self.entry_key] if self.entry_key in entries else []
         matches = [
             key
@@ -121,6 +200,19 @@ class CredentialStore:
         matching = self.matching_keys(entries)
         if matching and not force:
             raise ValueError("Parallel credentials already exist")
+        if self.agent == "codex" and self.keychain:
+            self.keychain.write(
+                json.dumps(
+                    {
+                        "server_name": "parallel",
+                        "url": LOGIN_URL,
+                        "client_id": "parallel-cli",
+                        "token_response": {"access_token": key, "token_type": "bearer"},
+                    },
+                    separators=(",", ":"),
+                )
+            )
+            return
         if self.agent == "codex":
             entry: dict[str, Any] = {
                 "server_name": "parallel",
@@ -138,7 +230,10 @@ class CredentialStore:
         for entry_key in matching:
             del entries[entry_key]
         entries[self.entry_key] = entry
-        _write_private(self.path, json.dumps(data, indent=2) + "\n")
+        if self.keychain:
+            self.keychain.write(json.dumps(data, separators=(",", ":")))
+        else:
+            _write_private(self.path, json.dumps(data, indent=2) + "\n")
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -148,33 +243,73 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _default_keychain() -> str:
+    result = subprocess.run(
+        ["/usr/bin/security", "default-keychain", "-d", "user"], capture_output=True, encoding="utf-8", timeout=15
+    )
+    match = re.fullmatch(r'"(/[^"\x00\r\n]+)"', result.stdout.strip())
+    if result.returncode or not match:
+        raise OSError("No default user Keychain")
+    return match[1]
+
+
+def _claude_keychain() -> MacKeychainItem | None:
+    if os.environ.get("CLAUDE_CODE_CUSTOM_OAUTH_URL") or any(
+        os.environ.get(name) for name in ("USE_LOCAL_OAUTH", "USE_STAGING_OAUTH")
+    ):
+        return None
+    directory = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR", os.environ.get("CLAUDE_CONFIG_DIR", ""))
+    service = "Claude Code-credentials"
+    if directory:
+        service += "-" + hashlib.sha256(unicodedata.normalize("NFC", directory).encode()).hexdigest()[:8]
+    try:
+        account = os.environ.get("USER") or getpass.getuser()
+    except (KeyError, OSError):
+        account = ""
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", account):
+        account = "claude-code-user"
+    return MacKeychainItem(service, account)
+
+
 def _credential_store(config: AgentConfig) -> CredentialStore | None:
     name = config.name
     home = Path.home()
     if name in ("codex", "claude"):
-        # Codex Auto reads the keyring first, then the file if no keyring
-        # credential is found. Its effective backend can differ per launch.
-        if name == "codex" and config.data.get("mcp_oauth_credentials_store") != "file":
-            return None
-        if name == "claude" and sys.platform == "darwin":
-            return None
         payload = {"type": "http", "url": LOGIN_URL, "headers": {}}
         digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=name == "codex").encode())
         entry_key = f"parallel|{digest.hexdigest()[:16]}"
         if name == "codex":
+            mode = config.data.get("mcp_oauth_credentials_store", "auto")
+            keychain = None
+            if mode != "file":
+                if sys.platform != "darwin" or mode not in ("auto", "keyring"):
+                    return None
+                features = config.data.get("features", {})
+                if not isinstance(features, MutableMapping) or features.get("secret_auth_storage"):
+                    return None
+                keychain = MacKeychainItem("Codex MCP Credentials", entry_key, _default_keychain())
             return CredentialStore(
                 name,
                 config.path.with_name(".credentials.json"),
                 entry_key,
                 frozenset({"server_name", "server_url", "client_id", "access_token"}),
+                keychain=keychain,
+                codex_auto=mode == "auto" and keychain is not None,
             )
-        directory = _env_path("CLAUDE_CONFIG_DIR", home / ".claude")
+        keychain = _claude_keychain() if sys.platform == "darwin" else None
+        if sys.platform == "darwin" and keychain is None:
+            return None
+        dir_var = "CLAUDE_CONFIG_DIR"
+        if keychain and "CLAUDE_SECURESTORAGE_CONFIG_DIR" in os.environ:
+            dir_var = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+        directory = _env_path(dir_var, home / ".claude")
         return CredentialStore(
             name,
             directory / ".credentials.json",
             entry_key,
             frozenset({"serverName", "serverUrl", "accessToken", "clientId", "discoveryState"}),
             "mcpOAuth",
+            keychain=keychain,
         )
     if name == "antigravity":
         if config.path.parent.name == "antigravity" or not _antigravity_cli_installed():
@@ -324,16 +459,16 @@ def _sign_in(name: str, reason: str) -> None:
 def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> None:
     stores = []
     for config in configs:
-        store = _credential_store(config)
-        if store is None:
-            _sign_in(config.name, "credential store cannot be written by parallel-cli")
-            continue
         try:
+            store = _credential_store(config)
+            if store is None:
+                _sign_in(config.name, "credential store cannot be written by parallel-cli")
+                continue
             _, entries = store.read()
             if not store.writable():
                 raise PermissionError
             matching = store.matching_keys(entries)
-        except (OSError, ValueError):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             _sign_in(config.name, "could not read a recognized credential store")
             continue
         if matching and not force:
@@ -356,7 +491,7 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
     for store in stores:
         try:
             store.write(key, force)
-        except (OSError, ValueError):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             _sign_in(store.agent, "could not safely update the credential store")
 
 

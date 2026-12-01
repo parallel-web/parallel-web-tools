@@ -1,5 +1,7 @@
 import json
 import os
+import shlex
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -192,6 +194,8 @@ def test_keyring_modes_fall_back_without_minting(setup, monkeypatch, mode):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    run = Mock(return_value=mcp.subprocess.CompletedProcess([], 36, stdout="", stderr="Keychain unavailable"))
+    monkeypatch.setattr(mcp.subprocess, "run", run)
     config = setup.home / ".codex/config.toml"
     config.parent.mkdir()
     config.write_text(mode)
@@ -203,6 +207,130 @@ def test_keyring_modes_fall_back_without_minting(setup, monkeypatch, mode):
     assert mcp.LOGIN_URL in config.read_text()
     assert not config.with_name(".credentials.json").exists()
     assert not (setup.home / ".claude/.credentials.json").exists()
+    setup.mint.assert_not_called()
+
+
+@pytest.fixture
+def keychain(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    monkeypatch.setenv("USER", "fixture-user")
+    for name in (
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "USE_LOCAL_OAUTH",
+        "USE_STAGING_OAUTH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    default = "/Users/fixture-user/Library/Keychains/login with spaces.keychain-db"
+    items = {}
+    writes = []
+
+    def item(args):
+        return args[args.index("-s") + 1], args[args.index("-a") + 1]
+
+    def run(args, **kwargs):
+        assert args[0] == "/usr/bin/security"
+        assert "fixture-mcp-key" not in " ".join(args)
+        assert kwargs["capture_output"]
+        if args[1:] == ["default-keychain", "-d", "user"]:
+            return mcp.subprocess.CompletedProcess(args, 0, stdout=f'    "{default}"\n')
+        if args[1:3] == ["find-generic-password", "-w"]:
+            key = item(args)
+            if key[0] == "Codex MCP Credentials":
+                assert args[-1] == default
+            if key not in items:
+                return mcp.subprocess.CompletedProcess(args, 44, stdout="")
+            return mcp.subprocess.CompletedProcess(args, 0, stdout=items[key] + "\n")
+        assert args == ["/usr/bin/security", "-i"]
+        command = shlex.split(kwargs["input"])
+        assert command[:2] == ["add-generic-password", "-U"]
+        key = item(command)
+        if key[0] == "Codex MCP Credentials":
+            assert command[-1] == default
+        items[key] = command[command.index("-w") + 1]
+        writes.append(key)
+        return mcp.subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+    return SimpleNamespace(items=items, writes=writes)
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "keyring"])
+def test_macos_seeds_both_keychain_items(setup, keychain, mode):
+    config = setup.home / ".codex/config.toml"
+    config.parent.mkdir()
+    if mode:
+        config.write_text(f'mcp_oauth_credentials_store = "{mode}"\n')
+    codex = ("Codex MCP Credentials", "parallel|beb12ae80b79ec1d")
+    claude = ("Claude Code-credentials", "fixture-user")
+    original = {
+        "claudeAiOauth": {"accessToken": 'unrelated-"login"\\value'},
+        "mcpOAuth": {"other": {"serverName": "other", "accessToken": "unrelated-mcp"}},
+    }
+    keychain.items[claude] = json.dumps(original)
+
+    result = setup.run(main, ["configure-mcp", "codex", "claude"])
+
+    assert result.exit_code == 0, result.output
+    assert "mcp login parallel" not in result.output
+    assert "fixture-mcp-key" not in result.output
+    assert keychain.writes == [codex, claude]
+    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - codex claude")
+    assert json.loads(keychain.items[codex]) == {
+        "server_name": "parallel",
+        "url": mcp.LOGIN_URL,
+        "client_id": "parallel-cli",
+        "token_response": {"access_token": "fixture-mcp-key", "token_type": "bearer"},
+    }
+    original["mcpOAuth"]["parallel|5b7bc15bc6d63a24"] = {
+        "serverName": "parallel",
+        "serverUrl": mcp.LOGIN_URL,
+        "accessToken": "fixture-mcp-key",
+    }
+    assert json.loads(keychain.items[claude]) == original
+    assert tomlkit.parse(config.read_text()).get("mcp_oauth_credentials_store") == mode
+    assert mcp.LOGIN_URL in config.read_text()
+    assert not config.with_name(".credentials.json").exists()
+    assert not (setup.home / ".claude/.credentials.json").exists()
+
+    setup.mint.return_value = "rotated-fixture-key"
+    result = setup.run(main, ["configure-mcp", "codex", "claude", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(keychain.items[codex])["token_response"]["access_token"] == "rotated-fixture-key"
+    original["mcpOAuth"]["parallel|5b7bc15bc6d63a24"]["accessToken"] = "rotated-fixture-key"
+    assert json.loads(keychain.items[claude]) == original
+
+
+@pytest.mark.parametrize("content", ["{broken", '{"claudeAiOauth": {}, "keychainOverflow": {"slot": "a"}}'])
+def test_macos_preserves_unsupported_claude_item(setup, keychain, monkeypatch, content):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(setup.home / "claude"))
+    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/Users/fixture-user/Claude Profile")
+    digest = sha256(b"/Users/fixture-user/Claude Profile").hexdigest()[:8]
+    item = (f"Claude Code-credentials-{digest}", "fixture-user")
+    keychain.items[item] = content
+
+    result = setup.run(main, ["configure-mcp", "claude", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "claude mcp login parallel" in result.output
+    assert keychain.items == {item: content}
+    assert keychain.writes == []
+    setup.mint.assert_not_called()
+
+
+def test_macos_codex_leaves_encrypted_secrets_backend_alone(setup, keychain):
+    config = setup.home / ".codex/config.toml"
+    config.parent.mkdir()
+    config.write_text('mcp_oauth_credentials_store = "keyring"\n[features]\nsecret_auth_storage = true\n')
+
+    result = setup.run(main, ["configure-mcp", "codex"])
+
+    assert result.exit_code == 0, result.output
+    assert "codex mcp login parallel" in result.output
+    assert keychain.writes == []
     setup.mint.assert_not_called()
 
 
