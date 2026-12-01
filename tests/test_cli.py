@@ -1135,7 +1135,8 @@ def decide_response(mock_cli_client):
 
 class TestDecideCommand:
     @pytest.mark.parametrize(
-        ("probability", "display"), [(0.72, "true (72%)"), (0.5, "true (50%)"), (0.2, "false (20%)")]
+        ("probability", "display"),
+        [(0.72, "true (72% chance true)"), (0.5, "true (50% chance true)"), (0.42, "false (42% chance true)")],
     )
     def test_default_noul_from_stdin(self, runner, mock_cli_client, decide_response, probability, display):
         decide_response({"answer": {"type": "noul", "noul": probability}})

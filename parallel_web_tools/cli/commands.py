@@ -1431,7 +1431,7 @@ def _print_decision(result: DecisionResponse) -> None:
         answer = next(iter(result.answers.values()))
         if isinstance(answer, AnswersGroundedNoulAnswer):
             outcome = "true" if answer.noul >= 0.5 else "false"
-            console.print(f"{outcome} ({answer.noul:.0%})")
+            console.print(f"{outcome} ({answer.noul:.0%} chance true)")
             return
 
     table = Table("Question", "Type", "Answer", "Probabilities", "Confidence")

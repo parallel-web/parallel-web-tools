@@ -98,14 +98,17 @@ def web_cases() -> tuple[Case, ...]:
 def decide_case() -> Case:
     body = {"questions": {"answer": {"type": "noul", "instructions": DECIDE_QUESTION}}, "state": None}
     reply = {
-        "answers": {"answer": {"type": "noul", "noul": 0.99}},
+        "answers": {"answer": {"type": "noul", "noul": 0.42}},
         "citations": [{"title": "Example Domain", "url": URL, "excerpts": [CONTENT]}],
         "decision_id": "decisions_smoke",
         "mode": "fast",
         "usage": {"input_tokens": 42, "output_tokens": 0},
     }
     return Case(
-        "decide", ("decide", DECIDE_QUESTION, "--json"), (Exchange("POST", "/v1/decisions", reply, body),), reply
+        "decide",
+        ("decide", DECIDE_QUESTION),
+        (Exchange("POST", "/v1/decisions", reply, body),),
+        "false (42% chance true)",
     )
 
 
