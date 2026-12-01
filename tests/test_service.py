@@ -78,7 +78,7 @@ def test_create_cli_mcp_key_uses_cli_app_and_control_bearer():
         "app_id": "app_cli",
         "app_name": service.PARALLEL_CLI_APP_NAME,
         "api_key_id": "key_1",
-        "api_key_name": "parallel-cli MCP (codex)",
+        "api_key_name": "parallel-cli MCP - codex",
         "created_by_user_id": "user_1",
         "created_by_user_email": "user@example.com",
         "display_value": "pk_…",
@@ -86,11 +86,11 @@ def test_create_cli_mcp_key_uses_cli_app_and_control_bearer():
         "raw_api_key": "fixture-minted-key",
     }
     with _patch_urlopen([apps, key], capture):
-        assert create_cli_mcp_key("control-token", "parallel-cli MCP (codex)") == "fixture-minted-key"
+        assert create_cli_mcp_key("control-token", "parallel-cli MCP - codex") == "fixture-minted-key"
     assert capture["method"] == "POST"
     assert capture["url"].endswith("/service/v1/apps/app_cli/keys")
     assert capture["headers"]["Authorization"] == "Bearer control-token"
-    assert json.loads(capture["body"]) == {"api_key_name": "parallel-cli MCP (codex)"}
+    assert json.loads(capture["body"]) == {"api_key_name": "parallel-cli MCP - codex"}
 
 
 def _oauth_credential_response(refresh_token: str = "rt_minted", audience: str = "https://api.parallel.ai") -> dict:

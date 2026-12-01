@@ -72,7 +72,7 @@ def test_oauth_key_shared_preserving_unrelated_config_and_skip_until_force(setup
     args = ["configure-mcp", "codex", "claude", "codex"]
     result = setup.run(main, args)
     assert result.exit_code == 0, result.output
-    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP (codex, claude)")
+    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - codex claude")
     assert "fixture-mcp-key" not in result.output
     auth = {"Authorization": "Bearer fixture-mcp-key"}
     claude_data = json.loads(claude.read_text())

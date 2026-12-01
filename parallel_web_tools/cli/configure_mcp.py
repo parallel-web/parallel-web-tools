@@ -154,7 +154,7 @@ def _connection(agents: list[str]) -> tuple[str, str | None]:
             ) from None
         else:
             try:
-                return MCP_URL, create_cli_mcp_key(token, f"parallel-cli MCP ({', '.join(agents)})")
+                return MCP_URL, create_cli_mcp_key(token, f"parallel-cli MCP - {' '.join(agents)}")
             except Exception:
                 click.echo(
                     "Warning: Could not create a Parallel API key. Sign in to Parallel from each agent to use the MCP.",
