@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import shlex
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +16,7 @@ from parallel_web_tools.cli import configure_mcp as mcp
 from parallel_web_tools.cli.commands import main
 from parallel_web_tools.core import credentials
 from parallel_web_tools.core.auth import get_control_api_access_token
-from parallel_web_tools.core.service import ServiceApiError
+from parallel_web_tools.core.service import MintedMcpKey, ServiceApiError
 
 
 @pytest.fixture
@@ -33,11 +35,20 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(mcp.shutil, "which", lambda _: None)
     control = Mock(side_effect=mcp.ReauthenticationRequired())
-    mint = Mock(return_value="fixture-mcp-key")
+    mint = Mock(return_value=MintedMcpKey("fixture-app", "fixture-key-id", "fixture-mcp-key"))
+    delete = Mock()
     monkeypatch.setattr(mcp, "get_control_api_access_token", control)
     monkeypatch.setattr(mcp, "create_cli_mcp_key", mint)
+    monkeypatch.setattr(mcp, "delete_cli_mcp_key", delete)
     monkeypatch.setattr("parallel_web_tools.cli.commands._auto_update", lambda: None)
-    return SimpleNamespace(home=tmp_path, run=CliRunner().invoke, control=control, mint=mint)
+    return SimpleNamespace(home=tmp_path, run=CliRunner().invoke, control=control, mint=mint, delete=delete)
+
+
+def _assert_minted_for(setup, agents):
+    setup.mint.assert_called_once()
+    token, name = setup.mint.call_args.args
+    assert token == "fixture-control"
+    assert re.fullmatch(rf"parallel-cli MCP - {agents} - [0-9a-f]{{16}}", name)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +95,7 @@ def test_oauth_key_shared_preserving_unrelated_config_and_skip_until_force(setup
     args = ["configure-mcp", "codex", "claude", "codex"]
     result = setup.run(main, args)
     assert result.exit_code == 0, result.output
-    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - codex claude")
+    _assert_minted_for(setup, "codex claude")
     assert "fixture-mcp-key" not in result.output
     claude_data = json.loads(claude.read_text())
     assert claude_data["projects"] == {"one": {}}
@@ -124,7 +135,7 @@ def test_oauth_key_shared_preserving_unrelated_config_and_skip_until_force(setup
     codex_state["legacy-parallel"] = {**next(iter(codex_state.values())), "access_token": "prior-codex-key"}
     codex_state["unrelated"] = {**codex_state["legacy-parallel"], "server_name": "other"}
     codex_store.write_text(json.dumps(codex_state))
-    setup.mint.return_value = "replacement-key"
+    setup.mint.return_value = replace(setup.mint.return_value, secret="replacement-key")
     result = setup.run(main, [*args, "--force"])
     assert result.exit_code == 0, result.output
     assert setup.mint.call_count == 2
@@ -278,7 +289,7 @@ def test_macos_seeds_both_keychain_items(setup, keychain, mode):
     assert "mcp login parallel" not in result.output
     assert "fixture-mcp-key" not in result.output
     assert keychain.writes == [codex, claude]
-    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - codex claude")
+    _assert_minted_for(setup, "codex claude")
     assert json.loads(keychain.items[codex]) == {
         "server_name": "parallel",
         "url": mcp.LOGIN_URL,
@@ -296,7 +307,7 @@ def test_macos_seeds_both_keychain_items(setup, keychain, mode):
     assert not config.with_name(".credentials.json").exists()
     assert not (setup.home / ".claude/.credentials.json").exists()
 
-    setup.mint.return_value = "rotated-fixture-key"
+    setup.mint.return_value = replace(setup.mint.return_value, secret="rotated-fixture-key")
     result = setup.run(main, ["configure-mcp", "codex", "claude", "--force"])
 
     assert result.exit_code == 0, result.output
@@ -372,6 +383,7 @@ def test_macos_claude_reports_write_failure_without_secrets(setup, keychain, mon
     assert keychain.writes == []
     assert reads == 2
     setup.mint.assert_called_once()
+    setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
 
 
 def test_macos_codex_leaves_encrypted_secrets_backend_alone(setup, keychain):
@@ -436,6 +448,7 @@ def test_mint_failure_uses_agent_oauth(setup):
     assert "Sign in to Parallel from each agent" in result.output
     assert "opencode mcp auth parallel" in result.output
     assert "fixture-sensitive-response" not in result.output
+    setup.delete.assert_not_called()
     config = json.loads((setup.home / ".config/opencode/opencode.json").read_text())
     assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
 
@@ -468,9 +481,60 @@ def test_macos_claude_force_reports_mint_failure_without_changing_keychain(setup
     assert "claude mcp login parallel" in result.output
     assert "fixture-sensitive-response" not in result.output
     assert "fixture-old-key" not in result.output
-    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - claude")
+    _assert_minted_for(setup, "claude")
+    setup.delete.assert_not_called()
     assert keychain.items[item] == content
     assert keychain.writes == []
+
+
+def test_mcp_retry_uses_a_new_valid_name_even_when_cleanup_fails(setup, monkeypatch):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    setup.delete.side_effect = OSError("fixture-sensitive-response")
+    codex_dir = setup.home / ".codex"
+    codex_dir.mkdir()
+    (codex_dir / "config.toml").write_text('mcp_oauth_credentials_store = "file"\n')
+    monkeypatch.setattr(mcp.sys, "platform", "linux")
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if name == "agy" else None)
+    write = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(mcp.CredentialStore, "write", write)
+    args = ["configure-mcp", *mcp.AGENTS, "--force"]
+
+    names = []
+    for _ in range(2):
+        result = setup.run(main, args)
+        assert result.exit_code == 0, result.output
+        name = setup.mint.call_args.args[1]
+        assert len(name) <= 64
+        assert re.fullmatch(r"[A-Za-z0-9 _-]+", name)
+        assert f'Could not delete unused Parallel API key "{name}"' in result.output
+        assert "fixture-sensitive-response" not in result.output
+        assert "fixture-mcp-key" not in result.output
+        names.append(name)
+
+    assert names[0] != names[1]
+    assert setup.mint.call_count == setup.delete.call_count == 2
+    assert write.call_count == 2 * len(mcp.AGENTS)
+
+
+def test_partial_store_failure_keeps_shared_key(setup, monkeypatch):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    write = mcp.CredentialStore.write
+
+    def write_except_pi(store, key, force):
+        if store.agent == "pi":
+            raise PermissionError
+        write(store, key, force)
+
+    monkeypatch.setattr(mcp.CredentialStore, "write", write_except_pi)
+    result = setup.run(main, ["configure-mcp", "opencode", "pi"])
+
+    assert result.exit_code == 0, result.output
+    assert "pi mcp login parallel" in result.output
+    assert not (setup.home / ".pi/agent/mcp-auth.json").exists()
+    assert "fixture-mcp-key" in (setup.home / ".local/share/opencode/mcp-auth.json").read_text()
+    setup.delete.assert_not_called()
 
 
 def test_all_detects_only_installed_agents(setup, monkeypatch):

@@ -11,10 +11,12 @@ import pytest
 
 from parallel_web_tools.core import service
 from parallel_web_tools.core.service import (
+    MintedMcpKey,
     ServiceApiError,
     add_balance,
     create_cli_mcp_key,
     create_oauth_credential,
+    delete_cli_mcp_key,
     get_balance,
     list_apps,
     provision_cli_oauth_credential,
@@ -86,11 +88,24 @@ def test_create_cli_mcp_key_uses_cli_app_and_control_bearer():
         "raw_api_key": "fixture-minted-key",
     }
     with _patch_urlopen([apps, key], capture):
-        assert create_cli_mcp_key("control-token", "parallel-cli MCP - codex") == "fixture-minted-key"
+        minted = create_cli_mcp_key("control-token", "parallel-cli MCP - codex")
+    assert minted == MintedMcpKey("app_cli", "key_1", "fixture-minted-key")
+    assert "fixture-minted-key" not in repr(minted)
     assert capture["method"] == "POST"
     assert capture["url"].endswith("/service/v1/apps/app_cli/keys")
     assert capture["headers"]["Authorization"] == "Bearer control-token"
     assert json.loads(capture["body"]) == {"api_key_name": "parallel-cli MCP - codex"}
+
+
+def test_delete_cli_mcp_key_targets_the_minted_key_by_id():
+    capture = {}
+    key = MintedMcpKey("app_cli", "key_1", "fixture-minted-key")
+    with _patch_urlopen(b"", capture):
+        delete_cli_mcp_key("control-token", key)
+    assert capture["method"] == "DELETE"
+    assert capture["url"].endswith("/service/v1/apps/app_cli/keys/key_1")
+    assert capture["headers"]["Authorization"] == "Bearer control-token"
+    assert capture["body"] == ""
 
 
 @pytest.mark.parametrize(

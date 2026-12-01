@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -22,9 +23,10 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from parallel_web_tools.core.auth import ReauthenticationRequired, get_control_api_access_token
-from parallel_web_tools.core.service import ServiceApiError, create_cli_mcp_key
+from parallel_web_tools.core.service import ServiceApiError, create_cli_mcp_key, delete_cli_mcp_key
 
 AGENTS = ("codex", "claude", "antigravity", "pi", "opencode")
+MAX_KEY_NAME_LENGTH = 64
 MCP_URL = "https://mcp.parallel.ai/mcp"
 LOGIN_URL = f"{MCP_URL}?login"
 SIGN_IN = {
@@ -504,8 +506,12 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
     if not stores:
         return
     agents = " ".join(store.agent for store in stores)
+    suffix = secrets.token_hex(8)
+    key_name = f"parallel-cli MCP - {agents} - {suffix}"
+    if len(key_name) > MAX_KEY_NAME_LENGTH:
+        key_name = f"parallel-cli MCP - multiple agents - {suffix}"
     try:
-        key = create_cli_mcp_key(token, f"parallel-cli MCP - {agents}")
+        key = create_cli_mcp_key(token, key_name)
     except Exception as exc:
         reason = f" ({exc.safe_reason})" if isinstance(exc, ServiceApiError) and exc.safe_reason else ""
         click.echo(
@@ -516,13 +522,26 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
         for store in stores:
             _sign_in(store.agent, "no key installed")
         return
-    for store in stores:
-        try:
-            store.write(key, force)
-        except CredentialStoreError as exc:
-            _sign_in(store.agent, str(exc))
-        except (OSError, ValueError):
-            _sign_in(store.agent, "could not safely update the credential store")
+    stored = False
+    try:
+        for store in stores:
+            try:
+                store.write(key.secret, force)
+            except CredentialStoreError as exc:
+                _sign_in(store.agent, str(exc))
+            except (OSError, ValueError):
+                _sign_in(store.agent, "could not safely update the credential store")
+            else:
+                stored = True
+    finally:
+        if not stored:
+            try:
+                delete_cli_mcp_key(token, key)
+            except Exception:
+                click.echo(
+                    f'Warning: Could not delete unused Parallel API key "{key_name}". Revoke it in Parallel Platform.',
+                    err=True,
+                )
 
 
 @click.command()
