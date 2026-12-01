@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cli_smoke import command_paths, invoke_cli, json_result, live_research, live_web
-from cli_smoke_cases import enrich_cases, findall_cases
+from cli_smoke_cases import DECIDE_QUESTION, enrich_cases, findall_cases
 
 LIVE_CASES = {
     "web": {"search", "extract", "fetch"},
+    "decide": {"decide"},
     "research": {"research processors", "research run", "research status", "research poll"},
     "enrich": {"enrich suggest", "enrich plan", "enrich run", "enrich status", "enrich poll"},
     "findall": {
@@ -59,6 +60,7 @@ def live_spec(name: str, cost: str, *sources: str) -> LiveCase:
 
 LIVE_SPECS = {
     "web": live_spec("web", "cheap"),
+    "decide": live_spec("decide", "cheap"),
     "research": live_spec("research", "cheap", "parallel_web_tools/core/research.py"),
     "enrich": live_spec(
         "enrich",
@@ -140,6 +142,19 @@ def run_live(cli: Path, env: dict[str, str], cwd: Path, selected: list[str] | No
         try:
             if name == "web":
                 live_web(cli, env, cwd)
+            elif name == "decide":
+                result = run(("decide", DECIDE_QUESTION, "--json"))
+                decision_id = result.get("decision_id")
+                answer = result.get("answers", {}).get("answer", {})
+                probability = answer.get("noul")
+                require(
+                    isinstance(decision_id, str)
+                    and decision_id.startswith("decisions_")
+                    and answer.get("type") == "noul"
+                    and isinstance(probability, (int, float))
+                    and 0 <= probability <= 1,
+                    name,
+                )
             elif name == "research":
                 require(run(("research", "processors", "--json")).get("processors"), name)
                 live_research(cli, env, cwd)
