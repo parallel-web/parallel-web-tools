@@ -3,7 +3,6 @@ import json
 import os
 import re
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -199,285 +198,64 @@ def test_oauth_native_store(setup, monkeypatch, agent, path, store, entry_key, e
         assert credentials_path.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize(
-    "mode", ["", 'mcp_oauth_credentials_store = "auto"\n', 'mcp_oauth_credentials_store = "keyring"\n']
-)
-def test_keyring_modes_fall_back_without_minting(setup, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["", "auto", "keyring"])
+def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatch, mode):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
-    security = Mock()
-    security.SecKeychainCopyDomainDefault.return_value = -25291
-    security.SecKeychainFindGenericPassword.return_value = -25291
-    monkeypatch.setattr(mcp, "_keychain_frameworks", lambda: (security, Mock()))
-    config = setup.home / ".codex/config.toml"
-    config.parent.mkdir()
-    config.write_text(mode)
-    result = setup.run(main, ["configure-mcp", "codex", "claude"])
-    assert result.exit_code == 0, result.output
-    assert "codex mcp login parallel" in result.output
-    assert "claude mcp login parallel" in result.output
-    assert "Keychain unavailable; OSStatus -25291" in result.output
-    assert config.read_text().startswith(mode)
-    assert mcp.LOGIN_URL in config.read_text()
-    assert not config.with_name(".credentials.json").exists()
-    assert not (setup.home / ".claude/.credentials.json").exists()
-    setup.mint.assert_not_called()
-    security.SecKeychainAddGenericPassword.assert_not_called()
-    security.SecKeychainItemModifyAttributesAndData.assert_not_called()
-
-
-@pytest.fixture
-def keychain(setup, monkeypatch):
-    monkeypatch.setattr(mcp.sys, "platform", "darwin")
-    monkeypatch.setenv("USER", "fixture-user")
-    for name in (
-        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-        "USE_LOCAL_OAUTH",
-        "USE_STAGING_OAUTH",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    setup.control.side_effect = None
-    setup.control.return_value = "fixture-control"
-    default = 1
-    items = {}
-    references = {}
-    buffers = {}
-    writes = []
-
-    def put(pointer, type_, value):
-        ctypes.cast(pointer, ctypes.POINTER(type_))[0] = value
-
-    def copy_default(domain, out):
-        assert domain == 0
-        put(out, ctypes.c_void_p, default)
-        return 0
-
-    def item(service_size, service, account_size, account):
-        assert service_size == len(service)
-        assert account_size == len(account)
-        return service.decode(), account.decode()
-
-    def find(ref, service_size, service, account_size, account, size_out, data_out, item_out):
-        key = item(service_size, service, account_size, account)
-        assert ref.value == (default if key[0] == "Codex MCP Credentials" else None)
-        if key not in items:
-            return -25300
-        raw = items[key].encode()
-        buffer = ctypes.create_string_buffer(raw)
-        address = ctypes.addressof(buffer)
-        buffers[address] = buffer
-        references[2] = key
-        put(size_out, ctypes.c_uint32, len(raw))
-        put(data_out, ctypes.c_void_p, address)
-        put(item_out, ctypes.c_void_p, 2)
-        return 0
-
-    def save(key, length, data):
-        assert length == len(data)
-        items[key] = data.decode()
-        writes.append(key)
-        return 0
-
-    def add(ref, service_size, service, account_size, account, length, data, item_out):
-        assert ref.value == default
-        assert item_out is None
-        key = item(service_size, service, account_size, account)
-        assert key not in items
-        return save(key, length, data)
-
-    def modify(ref, attributes, length, data):
-        assert attributes is None
-        return save(references[ref.value], length, data)
-
-    def free(attributes, data):
-        assert attributes is None
-        del buffers[data.value]
-        return 0
-
-    def release(ref):
-        assert ref.value == default or references.pop(ref.value)
-
-    security = SimpleNamespace(
-        SecKeychainCopyDomainDefault=Mock(side_effect=copy_default),
-        SecKeychainFindGenericPassword=Mock(side_effect=find),
-        SecKeychainItemFreeContent=Mock(side_effect=free),
-        SecKeychainAddGenericPassword=Mock(side_effect=add),
-        SecKeychainItemModifyAttributesAndData=Mock(side_effect=modify),
-    )
-    frameworks = {
-        "/System/Library/Frameworks/Security.framework/Security": security,
-        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": SimpleNamespace(
-            CFRelease=Mock(side_effect=release)
-        ),
-    }
-    mcp._keychain_frameworks.cache_clear()
-    monkeypatch.setattr(ctypes, "CDLL", frameworks.__getitem__)
-    monkeypatch.setattr(mcp.subprocess, "run", Mock(side_effect=AssertionError("unexpected subprocess")))
-    yield SimpleNamespace(items=items, writes=writes, security=security)
-    mcp._keychain_frameworks.cache_clear()
-    assert not references
-    assert not buffers
-
-
-@pytest.mark.parametrize("mode", [None, "auto", "keyring"])
-def test_macos_seeds_both_keychain_items(setup, keychain, mode):
-    config = setup.home / ".codex/config.toml"
-    config.parent.mkdir()
+    load_framework = Mock(side_effect=AssertionError("unexpected Keychain framework access"))
+    run = Mock(side_effect=AssertionError("unexpected Keychain subprocess"))
+    monkeypatch.setattr(ctypes, "CDLL", load_framework)
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+    codex_config = setup.home / ".codex/config.toml"
+    codex_config.parent.mkdir()
     if mode:
-        config.write_text(f'mcp_oauth_credentials_store = "{mode}"\n')
-    codex = ("Codex MCP Credentials", "parallel|beb12ae80b79ec1d")
-    claude = ("Claude Code-credentials", "fixture-user")
-    original = {
-        "claudeAiOauth": {"accessToken": 'unrelated-"login"\\value'},
-        "mcpOAuth": {"other": {"serverName": "other", "accessToken": "unrelated-mcp"}},
-    }
-    keychain.items[claude] = json.dumps(original)
+        codex_config.write_text(f'mcp_oauth_credentials_store = "{mode}"\n')
+    else:
+        codex_config.write_text("")
+    credential_paths = (codex_config.with_name(".credentials.json"), setup.home / ".claude/.credentials.json")
+    for path in credential_paths:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('{"unrelated": "fixture-old-key"}')
 
-    result = setup.run(main, ["configure-mcp", "codex", "claude"])
-
-    assert result.exit_code == 0, result.output
-    assert "mcp login parallel" not in result.output
-    assert "fixture-mcp-key" not in result.output
-    assert keychain.writes == [codex, claude]
-    _assert_minted_for(setup, "codex claude")
-    assert json.loads(keychain.items[codex]) == {
-        "server_name": "parallel",
-        "url": mcp.LOGIN_URL,
-        "client_id": "parallel-cli",
-        "token_response": {"access_token": "fixture-mcp-key", "token_type": "bearer"},
-    }
-    original["mcpOAuth"]["parallel|5b7bc15bc6d63a24"] = {
-        "serverName": "parallel",
-        "serverUrl": mcp.LOGIN_URL,
-        "accessToken": "fixture-mcp-key",
-    }
-    assert json.loads(keychain.items[claude]) == original
-    assert tomlkit.parse(config.read_text()).get("mcp_oauth_credentials_store") == mode
-    assert mcp.LOGIN_URL in config.read_text()
-    assert not config.with_name(".credentials.json").exists()
-    assert not (setup.home / ".claude/.credentials.json").exists()
-
-    setup.mint.return_value = replace(setup.mint.return_value, secret="rotated-fixture-key")
     result = setup.run(main, ["configure-mcp", "codex", "claude", "--force"])
 
     assert result.exit_code == 0, result.output
-    assert json.loads(keychain.items[codex])["token_response"]["access_token"] == "rotated-fixture-key"
-    original["mcpOAuth"]["parallel|5b7bc15bc6d63a24"]["accessToken"] = "rotated-fixture-key"
-    assert json.loads(keychain.items[claude]) == original
-
-
-@pytest.mark.parametrize(
-    ("content", "reason"),
-    [
-        ("{broken", "macOS Keychain item is not valid JSON"),
-        ('{"claudeAiOauth": {}, "keychainOverflow": {"slot": "a"}}', "Claude uses a split macOS Keychain item"),
-    ],
-)
-def test_macos_preserves_unsupported_claude_item(setup, keychain, monkeypatch, content, reason):
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(setup.home / "claude"))
-    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/Users/fixture-user/Claude Profile")
-    digest = sha256(b"/Users/fixture-user/Claude Profile").hexdigest()[:8]
-    item = (f"Claude Code-credentials-{digest}", "fixture-user")
-    keychain.items[item] = content
-
-    result = setup.run(main, ["configure-mcp", "claude", "--force"])
-
-    assert result.exit_code == 0, result.output
-    assert reason in result.output
+    assert "codex mcp login parallel" in result.output
     assert "claude mcp login parallel" in result.output
-    assert keychain.items == {item: content}
-    assert keychain.writes == []
+    assert "fixture-old-key" not in result.output
+    assert tomlkit.parse(codex_config.read_text()).get("mcp_oauth_credentials_store") == (mode or None)
+    assert mcp.LOGIN_URL in codex_config.read_text()
+    assert json.loads((setup.home / ".claude.json").read_text())["mcpServers"]["parallel"] == {
+        "type": "http",
+        "url": mcp.LOGIN_URL,
+    }
+    for path in credential_paths:
+        assert path.read_text() == '{"unrelated": "fixture-old-key"}'
     setup.mint.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("failure", "reason"),
-    [
-        ("write", "could not update the Keychain item (macOS Keychain: access denied; OSStatus -25293)"),
-        ("read", "could not read the Keychain item (macOS Keychain: user interaction not allowed"),
-        ("changed", "macOS Keychain item is not valid JSON"),
-    ],
-)
-def test_macos_claude_reports_write_failure_without_secrets(setup, keychain, failure, reason):
-    item = ("Claude Code-credentials", "fixture-user")
-    store_secret = "private-claude-token"
-    original = json.dumps({"claudeAiOauth": {"accessToken": store_secret}})
-    keychain.items[item] = original
-    find = keychain.security.SecKeychainFindGenericPassword
-    original_find = find.side_effect
-
-    def read(*args):
-        if find.call_count == 2:
-            if failure == "read":
-                return -25308
-            if failure == "changed":
-                keychain.items[item] = "not JSON " + store_secret
-                try:
-                    return original_find(*args)
-                finally:
-                    keychain.items[item] = original
-        return original_find(*args)
-
-    find.side_effect = read
-    modify = keychain.security.SecKeychainItemModifyAttributesAndData
-    if failure == "write":
-        modify.side_effect = None
-        modify.return_value = -25293
-    result = setup.run(main, ["configure-mcp", "claude", "--force"])
-
-    assert result.exit_code == 0, result.output
-    assert reason in result.output
-    assert "claude mcp login parallel" in result.output
-    assert store_secret not in result.output
-    assert "fixture-mcp-key" not in result.output
-    assert keychain.items == {item: original}
-    assert keychain.writes == []
-    assert find.call_count == 2
-    assert modify.call_count == (1 if failure == "write" else 0)
-    keychain.security.SecKeychainAddGenericPassword.assert_not_called()
-    setup.mint.assert_called_once()
-    setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
-
-
-def test_macos_updates_large_claude_item_in_place(setup, keychain):
-    item = ("Claude Code-credentials", "fixture-user")
-    store_secret = "private-claude-token" * 250
-    original = {
-        "claudeAiOauth": {"accessToken": store_secret},
-        "mcpOAuth": {"other": {"serverName": "other", "accessToken": "unrelated-mcp"}},
-    }
-    keychain.items[item] = json.dumps(original)
-
-    result = setup.run(main, ["configure-mcp", "claude", "--force"])
-
-    assert result.exit_code == 0, result.output
-    assert "mcp login parallel" not in result.output
-    assert store_secret not in result.output
-    assert "fixture-mcp-key" not in result.output
-    original["mcpOAuth"]["parallel|5b7bc15bc6d63a24"] = {
-        "serverName": "parallel",
-        "serverUrl": mcp.LOGIN_URL,
-        "accessToken": "fixture-mcp-key",
-    }
-    assert json.loads(keychain.items[item]) == original
-    keychain.security.SecKeychainItemModifyAttributesAndData.assert_called_once()
-    keychain.security.SecKeychainAddGenericPassword.assert_not_called()
     setup.delete.assert_not_called()
+    load_framework.assert_not_called()
+    run.assert_not_called()
 
 
-def test_macos_codex_leaves_encrypted_secrets_backend_alone(setup, keychain):
+def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
     config = setup.home / ".codex/config.toml"
     config.parent.mkdir()
-    config.write_text('mcp_oauth_credentials_store = "keyring"\n[features]\nsecret_auth_storage = true\n')
+    config.write_text('mcp_oauth_credentials_store = "file"\n')
 
-    result = setup.run(main, ["configure-mcp", "codex"])
+    result = setup.run(main, ["configure-mcp", "codex", "claude"])
 
     assert result.exit_code == 0, result.output
-    assert "codex mcp login parallel" in result.output
-    assert keychain.writes == []
-    setup.mint.assert_not_called()
+    assert "codex mcp login parallel" not in result.output
+    assert "claude mcp login parallel" in result.output
+    _assert_minted_for(setup, "codex")
+    stored = json.loads(config.with_name(".credentials.json").read_text())
+    assert stored["parallel|beb12ae80b79ec1d"]["access_token"] == "fixture-mcp-key"
+    assert not (setup.home / ".claude/.credentials.json").exists()
+    setup.delete.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -534,14 +312,16 @@ def test_mint_failure_uses_agent_oauth(setup):
     assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
 
 
-def test_macos_claude_force_reports_mint_failure_without_changing_keychain(setup, keychain):
+def test_claude_force_reports_mint_failure_without_changing_file_store(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "linux")
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     setup.mint.side_effect = ServiceApiError(
         "fixture-sensitive-response",
         safe_reason="create key: HTTP 409: An active API key with this name already exists",
     )
-    item = ("Claude Code-credentials", "fixture-user")
+    store = setup.home / ".claude/.credentials.json"
+    store.parent.mkdir()
     content = json.dumps(
         {
             "mcpOAuth": {
@@ -553,7 +333,7 @@ def test_macos_claude_force_reports_mint_failure_without_changing_keychain(setup
             },
         }
     )
-    keychain.items[item] = content
+    store.write_text(content)
 
     result = setup.run(main, ["configure-mcp", "claude", "--force"])
 
@@ -564,8 +344,7 @@ def test_macos_claude_force_reports_mint_failure_without_changing_keychain(setup
     assert "fixture-old-key" not in result.output
     _assert_minted_for(setup, "claude")
     setup.delete.assert_not_called()
-    assert keychain.items[item] == content
-    assert keychain.writes == []
+    assert store.read_text() == content
 
 
 def test_mcp_retry_uses_a_new_valid_name_even_when_cleanup_fails(setup, monkeypatch):

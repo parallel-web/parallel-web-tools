@@ -18,7 +18,7 @@ With an active `parallel-cli login`, the command configures the sign-in URL (`ht
 
 Each setup run gives its new key a unique name. If no agent saves the new key, the CLI tries to delete it and warns you if you need to revoke it manually.
 
-On macOS, Claude Code and Codex in auto or keyring mode can use Keychain. The CLI uses the macOS Security framework directly, without passing credentials to a subprocess. macOS may ask you to approve access to the item. The CLI does not modify Claude Code's split Keychain storage or Codex's encrypted secrets backend. Codex file mode still uses its credential file on all platforms, and the CLI leaves Codex's storage setting unchanged. For Antigravity, the CLI seeds only the Antigravity CLI store.
+On macOS, the CLI does not read or write Keychain. It configures the sign-in URL and prints `claude mcp login parallel` for Claude Code and `codex mcp login parallel` for Codex in auto or keyring mode. Codex file mode still uses its credential file on all platforms, and the CLI leaves Codex's storage setting unchanged. For Antigravity, the CLI seeds only the Antigravity CLI store.
 
 If the CLI can't create a key or can't safely write a recognized store, it prints how to sign in from that agent.
 
