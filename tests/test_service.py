@@ -93,6 +93,40 @@ def test_create_cli_mcp_key_uses_cli_app_and_control_bearer():
     assert json.loads(capture["body"]) == {"api_key_name": "parallel-cli MCP - codex"}
 
 
+@pytest.mark.parametrize(
+    ("status", "payload", "reason"),
+    [
+        (
+            409,
+            {
+                "detail": 'An active API key named "parallel-cli MCP - claude" already exists in this app. '
+                "Please choose a different name."
+            },
+            "create key: HTTP 409: An active API key with this name already exists in this app.",
+        ),
+        (401, {"detail": "Access token expired"}, "create key: HTTP 401: Access token expired"),
+        (422, {"detail": [{"msg": "Invalid name", "input": "fixture-sensitive-value"}]}, "create key: HTTP 422"),
+        (502, {"detail": "Bad gateway: fixture-sensitive-value"}, "create key: HTTP 502"),
+    ],
+)
+def test_create_cli_mcp_key_exposes_only_known_safe_service_messages(status, payload, reason):
+    apps = {"apps": [_app_item(service.PARALLEL_CLI_APP_NAME, "app_cli")]}
+    with _patch_urlopen([apps, _http_error(status, payload)]), pytest.raises(ServiceApiError) as error:
+        create_cli_mcp_key("control-token", "parallel-cli MCP - claude")
+
+    assert error.value.safe_reason == reason
+
+
+def test_create_cli_mcp_key_identifies_app_list_failure():
+    with (
+        _patch_urlopen(_http_error(401, {"detail": "Invalid access token"})),
+        pytest.raises(ServiceApiError) as error,
+    ):
+        create_cli_mcp_key("control-token", "parallel-cli MCP - claude")
+
+    assert error.value.safe_reason == "list apps: HTTP 401: Invalid access token"
+
+
 def _oauth_credential_response(refresh_token: str = "rt_minted", audience: str = "https://api.parallel.ai") -> dict:
     """Build a full CreateOAuthCredentialResponse payload."""
     return {

@@ -22,7 +22,7 @@ import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
 from parallel_web_tools.core.auth import ReauthenticationRequired, get_control_api_access_token
-from parallel_web_tools.core.service import create_cli_mcp_key
+from parallel_web_tools.core.service import ServiceApiError, create_cli_mcp_key
 
 AGENTS = ("codex", "claude", "antigravity", "pi", "opencode")
 MCP_URL = "https://mcp.parallel.ai/mcp"
@@ -506,9 +506,11 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
     agents = " ".join(store.agent for store in stores)
     try:
         key = create_cli_mcp_key(token, f"parallel-cli MCP - {agents}")
-    except Exception:
+    except Exception as exc:
+        reason = f" ({exc.safe_reason})" if isinstance(exc, ServiceApiError) and exc.safe_reason else ""
         click.echo(
-            "Warning: Could not create a Parallel API key. Sign in to Parallel from each agent to use the MCP.",
+            f"Warning: Could not create a Parallel API key{reason}. "
+            "Sign in to Parallel from each agent to use the MCP.",
             err=True,
         )
         for store in stores:

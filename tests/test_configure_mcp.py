@@ -14,6 +14,7 @@ from parallel_web_tools.cli import configure_mcp as mcp
 from parallel_web_tools.cli.commands import main
 from parallel_web_tools.core import credentials
 from parallel_web_tools.core.auth import get_control_api_access_token
+from parallel_web_tools.core.service import ServiceApiError
 
 
 @pytest.fixture
@@ -437,6 +438,39 @@ def test_mint_failure_uses_agent_oauth(setup):
     assert "fixture-sensitive-response" not in result.output
     config = json.loads((setup.home / ".config/opencode/opencode.json").read_text())
     assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
+
+
+def test_macos_claude_force_reports_mint_failure_without_changing_keychain(setup, keychain):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    setup.mint.side_effect = ServiceApiError(
+        "fixture-sensitive-response",
+        safe_reason="create key: HTTP 409: An active API key with this name already exists",
+    )
+    item = ("Claude Code-credentials", "fixture-user")
+    content = json.dumps(
+        {
+            "mcpOAuth": {
+                "parallel|5b7bc15bc6d63a24": {
+                    "serverName": "parallel",
+                    "serverUrl": mcp.LOGIN_URL,
+                    "accessToken": "fixture-old-key",
+                },
+            },
+        }
+    )
+    keychain.items[item] = content
+
+    result = setup.run(main, ["configure-mcp", "claude", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "Could not create a Parallel API key (create key: HTTP 409: An active API key" in result.output
+    assert "claude mcp login parallel" in result.output
+    assert "fixture-sensitive-response" not in result.output
+    assert "fixture-old-key" not in result.output
+    setup.mint.assert_called_once_with("fixture-control", "parallel-cli MCP - claude")
+    assert keychain.items[item] == content
+    assert keychain.writes == []
 
 
 def test_all_detects_only_installed_agents(setup, monkeypatch):
