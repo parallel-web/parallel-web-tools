@@ -3,6 +3,7 @@
 Wraps the subset of ``/service/v1/*`` endpoints the CLI consumes:
 
 - ``GET  /service/v1/apps``                            — list apps for the caller's org
+- ``POST /service/v1/apps/{app_id}/keys``               — create a user-owned API key
 - ``POST /service/v1/apps/{app_id}/oauth-credentials`` — create a product API OAuth credential
 - ``GET  /service/v1/balance``                         — read the org's prepaid balance
 - ``POST /service/v1/balance/add``                     — charge Stripe and top up balance
@@ -26,6 +27,8 @@ from parallel_web_tools.core.service_types import (
     AddBalanceRequest,
     AppItem,
     BalanceResponse,
+    CreateApiKeyRequestModel,
+    CreateKeyResponse,
     CreateOAuthCredentialRequest,
     CreateOAuthCredentialResponse,
     GetAppsForOrgResponseModel,
@@ -91,6 +94,20 @@ def create_oauth_credential(
         raise ServiceApiError(f"Unexpected create_oauth_credential response: {e}") from e
 
 
+def create_cli_mcp_key(access_token: str, name: str) -> str:
+    """Create a user-owned API key on the CLI app and return its secret."""
+    app_id = _cli_app_id(access_token)
+    body = CreateApiKeyRequestModel(api_key_name=name).model_dump()
+    data = _request("POST", f"/service/v1/apps/{app_id}/keys", access_token, body=body)
+    try:
+        key = CreateKeyResponse.model_validate(data).raw_api_key
+    except ValidationError:
+        raise ServiceApiError("Unexpected create API key response") from None
+    if not key:
+        raise ServiceApiError("Create API key response did not contain a key")
+    return key
+
+
 def get_balance(access_token: str) -> BalanceResponse:
     """Return the caller's current org balance."""
     data = _request("GET", "/service/v1/balance", access_token)
@@ -121,6 +138,12 @@ def provision_cli_oauth_credential(access_token: str, client_id: str, audience: 
     The refresh token in the result is only returned once, so the caller must
     persist it immediately.
     """
+    return create_oauth_credential(
+        access_token, _cli_app_id(access_token), client_id, audience, list(PRODUCT_API_SCOPES)
+    )
+
+
+def _cli_app_id(access_token: str) -> str:
     apps = list_apps(access_token)
     match = next((a for a in apps if a.app_name == PARALLEL_CLI_APP_NAME), None)
     if match is None:
@@ -128,4 +151,4 @@ def provision_cli_oauth_credential(access_token: str, client_id: str, audience: 
             f"No app named {PARALLEL_CLI_APP_NAME!r} found for this org. "
             "It should be auto-created during device authorization; contact support if missing."
         )
-    return create_oauth_credential(access_token, match.app_id, client_id, audience, list(PRODUCT_API_SCOPES))
+    return match.app_id

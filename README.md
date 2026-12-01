@@ -121,6 +121,8 @@ parallel-cli
 Run `parallel-cli skills install` to install or update agent skills. When using
 `--skill`, other managed skills are removed; unmanaged skills are preserved.
 
+Run [`parallel-cli configure-mcp --all`](docs/configure-mcp.md) to add the Parallel MCP to your installed coding agents.
+
 ## Quick Start
 
 ### 1. Authenticate

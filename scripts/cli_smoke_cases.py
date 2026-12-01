@@ -32,6 +32,7 @@ HELP_ONLY_COMMANDS = {
     ("completion", "install"),
     ("completion", "show"),
     ("config",),
+    ("configure-mcp",),
     ("research", "processors"),
     ("update",),
 }
