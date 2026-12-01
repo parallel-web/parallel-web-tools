@@ -12,7 +12,18 @@ from typing import Any, NoReturn, cast
 
 import click
 from dotenv import load_dotenv
+from parallel.types.advanced_decision_settings_param import AdvancedDecisionSettingsParam
+from parallel.types.decision_create_params import Questions
+from parallel.types.decision_response import (
+    AnswersGroundedChoiceAnswer,
+    AnswersGroundedNoulAnswer,
+    AnswersGroundedScoreAnswer,
+    DecisionResponse,
+)
+from parallel.types.decision_state_param import DecisionStateParam
 from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from parallel_web_tools import __version__
 from parallel_web_tools.cli.skills import create_skills_group
@@ -1318,6 +1329,207 @@ def search(
                     console.print(f"   [dim]{excerpt}[/dim]")
                 console.print()
 
+    except Exception as e:
+        _handle_error(e, output_json=output_json)
+
+
+# =============================================================================
+# Decide Command
+# =============================================================================
+
+
+def _read_decision_json(value: str | None, path: Path | None, option: str) -> Any:
+    if value is not None and path is not None:
+        raise click.UsageError(f"Use either {option} or {option}-file, not both.")
+    if value is None and path is None:
+        return None
+    try:
+        if path is not None:
+            value = path.read_text(encoding="utf-8")
+        elif value == "-" and option == "--state":
+            value = click.get_text_stream("stdin").read()
+        return json.loads(value or "")
+    except (ValueError, OSError) as e:
+        raise click.UsageError(f"Could not read JSON for {option}: {e}") from e
+
+
+def _decision_assignment(value: str, option: str, form: str = "NAME=TEXT") -> tuple[str, str]:
+    name, separator, text = value.partition("=")
+    if not separator or not name.strip() or not text.strip():
+        raise click.UsageError(f"{option} expects {form}.")
+    return name.strip(), text
+
+
+def _build_decision_questions(
+    question: str | None,
+    raw_questions: Any,
+    noul: tuple[str, ...],
+    choice: tuple[str, ...],
+    option: tuple[str, ...],
+    score: tuple[str, ...],
+    level: tuple[str, ...],
+) -> dict[str, Questions]:
+    questions: dict[str, Questions] = {}
+
+    def add(name: str, spec: Questions) -> None:
+        if name in questions:
+            raise click.UsageError(f"Duplicate question name: {name!r}.")
+        questions[name] = spec
+
+    if question:
+        add("answer", {"type": "noul", "instructions": question})
+    for name, spec in raw_questions.items():
+        add(name, spec)
+    for value in noul:
+        name, instructions = _decision_assignment(value, "--noul")
+        add(name, {"type": "noul", "instructions": instructions})
+
+    options: dict[str, dict[str, str]] = {}
+    for value in option:
+        key, description = _decision_assignment(value, "--option", "NAME.OPT=DESC")
+        name, separator, label = key.partition(".")
+        if not separator or not name or not label:
+            raise click.UsageError("--option expects NAME.OPT=DESC.")
+        criteria = options.setdefault(name, {})
+        if label in criteria:
+            raise click.UsageError(f"Duplicate option: {key!r}.")
+        criteria[label] = description
+    for value in choice:
+        name, instructions = _decision_assignment(value, "--choice")
+        criteria = options.pop(name, {})
+        if name in questions:
+            raise click.UsageError(f"Duplicate question name: {name!r}.")
+        if len(criteria) < 2:
+            raise click.UsageError(f"Choice question {name!r} needs at least two --option values.")
+        add(name, {"type": "choice", "instructions": instructions, "criteria": criteria})
+    if options:
+        raise click.UsageError(f"--option has no matching --choice for {next(iter(options))!r}.")
+
+    levels: dict[str, list[str]] = {}
+    for value in level:
+        name, description = _decision_assignment(value, "--level", "NAME=DESC")
+        levels.setdefault(name, []).append(description)
+    for value in score:
+        name, instructions = _decision_assignment(value, "--score")
+        criteria_levels = levels.pop(name, [])
+        if name in questions:
+            raise click.UsageError(f"Duplicate question name: {name!r}.")
+        if len(criteria_levels) < 2:
+            raise click.UsageError(f"Score question {name!r} needs at least two --level values.")
+        add(name, {"type": "score", "instructions": instructions, "criteria": criteria_levels})
+    if levels:
+        raise click.UsageError(f"--level has no matching --score for {next(iter(levels))!r}.")
+    if not questions:
+        raise click.UsageError(
+            "Provide at least one question: QUESTION, --noul, --choice, --score, or --questions[-file]."
+        )
+    return questions
+
+
+def _print_decision(result: DecisionResponse) -> None:
+    if len(result.answers) == 1:
+        answer = next(iter(result.answers.values()))
+        if isinstance(answer, AnswersGroundedNoulAnswer):
+            outcome = "true" if answer.noul >= 0.5 else "false"
+            console.print(f"{outcome} ({answer.noul:.0%})")
+            return
+
+    table = Table("Question", "Type", "Answer", "Probabilities", "Confidence")
+    for name, answer in result.answers.items():
+        probabilities = confidence = ""
+        if isinstance(answer, AnswersGroundedNoulAnswer):
+            kind = "noul"
+            value = "true" if answer.noul >= 0.5 else "false"
+            probabilities = f"true: {answer.noul:.0%}, false: {1 - answer.noul:.0%}"
+        elif isinstance(answer, (AnswersGroundedChoiceAnswer, AnswersGroundedScoreAnswer)):
+            if isinstance(answer, AnswersGroundedChoiceAnswer):
+                kind, value = "choice", answer.choice
+            else:
+                kind, value = "score", f"{answer.score:g}"
+            probabilities = ", ".join(f"{k}: {p:.0%}" for k, p in answer.probabilities.items())
+            if answer.confidence is not None:
+                confidence = f"{answer.confidence:.0%}"
+        else:
+            kind, value = "refusal", "refused"
+        table.add_row(Text(name), kind, Text(value), Text(probabilities), confidence)
+    console.print(table)
+    if result.citations:
+        console.print("Citations:")
+        for citation in result.citations:
+            line = f"{citation.title} — {citation.url}" if citation.title else citation.url
+            console.print(line, markup=False, highlight=False)
+    console.print(f"decision_id: {result.decision_id}", markup=False, highlight=False)
+
+
+@main.command()
+@click.argument("question", required=False)
+@click.option("--noul", multiple=True, metavar="NAME=TEXT", help="Add a yes/no question (repeatable)")
+@click.option("--choice", multiple=True, metavar="NAME=TEXT", help="Add a choice question (repeatable)")
+@click.option("--option", multiple=True, metavar="NAME.OPT=DESC", help="Add a choice option (repeatable)")
+@click.option("--score", multiple=True, metavar="NAME=TEXT", help="Add a score question (repeatable)")
+@click.option("--level", multiple=True, metavar="NAME=DESC", help="Add an ordered score level (repeatable)")
+@click.option("--questions", "questions_json", metavar="JSON", help="API-format questions object")
+@click.option(
+    "--questions-file", type=click.Path(dir_okay=False, path_type=Path), help="Read questions from a JSON file"
+)
+@click.option("--state", "state_json", metavar="JSON|-", help="Shared JSON context, or '-' to read from stdin")
+@click.option(
+    "--state-file", type=click.Path(dir_okay=False, path_type=Path), help="Read shared context from a JSON file"
+)
+@click.option("--after-date", help="Prefer sources published on or after this date (YYYY-MM-DD)")
+@click.option("--location", help="ISO 3166-1 alpha-2 country code for geo-targeted results (e.g. us, gb, de)")
+@click.option("--no-excerpts", is_flag=True, help="Omit excerpts from citations")
+@click.option("-o", "--output", "output_file", type=click.Path(), help="Save results to file (JSON)")
+@click.option("--json", "output_json", is_flag=True, help="Output as JSON")
+def decide(
+    question: str | None,
+    noul: tuple[str, ...],
+    choice: tuple[str, ...],
+    option: tuple[str, ...],
+    score: tuple[str, ...],
+    level: tuple[str, ...],
+    questions_json: str | None,
+    questions_file: Path | None,
+    state_json: str | None,
+    state_file: Path | None,
+    after_date: str | None,
+    location: str | None,
+    no_excerpts: bool,
+    output_file: str | None,
+    output_json: bool,
+):
+    """Answer questions using current web evidence.
+
+    QUESTION is a yes/no (noul) question named "answer". Use "-" to read it
+    from stdin. Add more questions with flags or an API-format JSON object.
+    """
+    if question == "-":
+        if state_json == "-":
+            raise click.UsageError("Read either QUESTION or --state from stdin, not both.")
+        question = click.get_text_stream("stdin").read().strip()
+    raw_questions = _read_decision_json(questions_json, questions_file, "--questions")
+    if questions_json is None and questions_file is None:
+        raw_questions = {}
+    if not isinstance(raw_questions, dict) or not all(isinstance(spec, dict) for spec in raw_questions.values()):
+        raise click.UsageError("--questions and --questions-file require a JSON object mapping names to questions.")
+    questions = _build_decision_questions(question, raw_questions, noul, choice, option, score, level)
+    state = cast("DecisionStateParam | None", _read_decision_json(state_json, state_file, "--state"))
+    advanced: AdvancedDecisionSettingsParam = {}
+    if after_date is not None:
+        advanced["after_date"] = after_date
+    if location is not None:
+        advanced["location"] = location
+    if no_excerpts:
+        advanced["include_excerpts"] = False
+
+    try:
+        from parallel_web_tools.core.auth import get_client
+
+        client = get_client(source="cli")
+        result = client.decisions.create(questions=questions, state=state, advanced_settings=advanced or None)
+        write_json_output(result.to_dict(), output_file, output_json)
+        if not output_json:
+            _print_decision(result)
     except Exception as e:
         _handle_error(e, output_json=output_json)
 

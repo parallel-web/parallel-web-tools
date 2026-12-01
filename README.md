@@ -36,7 +36,7 @@ curl -fsSL https://parallel.ai/install.sh | bash
 
 The shell script automatically detects your platform (macOS/Linux, x64/arm64) and installs to `~/.local/bin`.
 
-> **Note:** The standalone binary supports `search`, `extract`, `research`, and `enrich run` with CLI arguments, CSV files, and JSON files. For YAML config files, interactive planner, DuckDB/BigQuery sources, or deployment commands, use pip install.
+> **Note:** The standalone binary supports `search`, `decide`, `extract`, `research`, and `enrich run` with CLI arguments, CSV files, and JSON files. For YAML config files, interactive planner, DuckDB/BigQuery sources, or deployment commands, use pip install.
 
 ### npm
 
@@ -74,6 +74,7 @@ parallel-cli
 ├── login                   # Device OAuth login (single command)
 ├── logout                  # Remove stored credentials
 ├── search                  # Web search
+├── decide                  # Answer yes/no, choice, and score questions using web evidence
 ├── extract / fetch         # Extract content from URLs
 ├── research                # Deep research commands
 │   ├── run                 # Run deep research on a question or topic

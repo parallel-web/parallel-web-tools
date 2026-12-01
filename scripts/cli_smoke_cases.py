@@ -15,6 +15,7 @@ WEB_ARGS = {
     "extract": (URL, "--full-content"),
     "fetch": (URL, "--full-content"),
 }
+DECIDE_QUESTION = "Is example.com reserved for documentation?"
 RESEARCH_QUERY = "What is the purpose of the example.com domain? Answer in one sentence."
 RESEARCH_PROCESSOR = "lite"
 RESEARCH_ARGS = ("research", "run", RESEARCH_QUERY, "--processor", RESEARCH_PROCESSOR, "--no-wait", "--json")
@@ -92,6 +93,20 @@ def web_cases() -> tuple[Case, ...]:
             Case(command, (command, *args, "--json"), (Exchange("POST", f"/v1/{route}", reply, body),), expected)
         )
     return tuple(result)
+
+
+def decide_case() -> Case:
+    body = {"questions": {"answer": {"type": "noul", "instructions": DECIDE_QUESTION}}, "state": None}
+    reply = {
+        "answers": {"answer": {"type": "noul", "noul": 0.99}},
+        "citations": [{"title": "Example Domain", "url": URL, "excerpts": [CONTENT]}],
+        "decision_id": "decisions_smoke",
+        "mode": "fast",
+        "usage": {"input_tokens": 42, "output_tokens": 0},
+    }
+    return Case(
+        "decide", ("decide", DECIDE_QUESTION, "--json"), (Exchange("POST", "/v1/decisions", reply, body),), reply
+    )
 
 
 def research_cases() -> tuple[Case, ...]:
@@ -516,6 +531,7 @@ def skills_cases(endpoint: str) -> tuple[Case, ...]:
 def cases(endpoint: str) -> tuple[Case, ...]:
     return (
         *web_cases(),
+        decide_case(),
         *research_cases(),
         *account_cases(endpoint),
         *memory_cases(),
