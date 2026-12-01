@@ -70,6 +70,23 @@ class AgentConfig:
         _write_private(self.path, content)
 
 
+class CredentialStoreError(ValueError):
+    """A credential store error safe to show without revealing credential data."""
+
+
+def _run_security(action: str, args: list[str], *, command: str | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["/usr/bin/security", *args], input=command, capture_output=True, encoding="utf-8", timeout=15
+        )
+    except subprocess.TimeoutExpired:
+        raise CredentialStoreError(f"timed out trying to {action} (check for a macOS Keychain prompt)") from None
+    except UnicodeError:
+        raise CredentialStoreError(f"could not {action}: security returned invalid UTF-8") from None
+    except OSError:
+        raise CredentialStoreError(f"could not {action}: could not run /usr/bin/security") from None
+
+
 @dataclass(frozen=True)
 class MacKeychainItem:
     service: str
@@ -80,18 +97,21 @@ class MacKeychainItem:
         return ["-s", self.service, "-a", self.account]
 
     def read(self) -> str | None:
-        args = ["/usr/bin/security", "find-generic-password", "-w", *self._args()]
+        args = ["find-generic-password", "-w", *self._args()]
         if self.keychain:
             args.append(self.keychain)
-        result = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=15)
+        result = _run_security("read the macOS Keychain item", args)
         if result.returncode == 44:  # errSecItemNotFound
             return None
         if result.returncode:
-            raise OSError("Cannot read the Keychain item")
+            raise CredentialStoreError(f"could not read the macOS Keychain item (security exit {result.returncode})")
         value = result.stdout.strip()
         # security -w may hex-encode passwords with non-printable bytes.
         if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", value):
-            return bytes.fromhex(value).decode("utf-8")
+            try:
+                return bytes.fromhex(value).decode("utf-8")
+            except UnicodeError:
+                raise CredentialStoreError("macOS Keychain item contains invalid UTF-8") from None
         return value
 
     def write(self, value: str) -> None:
@@ -100,13 +120,13 @@ class MacKeychainItem:
             args.append(self.keychain)
         command = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in args) + "\n"
         # security -i takes commands on stdin, with a fixed-size line buffer.
-        if len(command.encode("utf-8")) >= 4096 or "\n" in command[:-1] or "\r" in command:
-            raise ValueError("Cannot safely pass the item to security")
-        result = subprocess.run(
-            ["/usr/bin/security", "-i"], input=command, capture_output=True, encoding="utf-8", timeout=15
-        )
+        if len(command.encode("utf-8")) >= 4096:
+            raise CredentialStoreError("merged macOS Keychain item exceeds the security stdin command limit")
+        if "\n" in command[:-1] or "\r" in command:
+            raise CredentialStoreError("macOS Keychain item cannot be passed safely to security")
+        result = _run_security("update the macOS Keychain item", ["-i"], command=command)
         if result.returncode:
-            raise OSError("Cannot update the Keychain item")
+            raise CredentialStoreError(f"could not update the macOS Keychain item (security exit {result.returncode})")
 
 
 @dataclass(frozen=True)
@@ -124,14 +144,17 @@ class CredentialStore:
             content = self.keychain.read()
             if content is None:
                 if self.agent == "claude" and os.path.lexists(self.path):
-                    raise ValueError("Claude may be using its file store")
+                    raise CredentialStoreError("Claude Keychain item was not found and a credential file exists")
                 if self.agent == "claude":
                     _default_keychain()
                 if self.codex_auto:
                     file_store = replace(self, keychain=None)
                     if file_store.matching_keys(file_store.read()[1]):
-                        raise ValueError("Codex is using its file store for Parallel")
-            data = json.loads(content, object_pairs_hook=_unique_object) if content is not None else {}
+                        raise CredentialStoreError("Codex is using its file store for Parallel")
+            try:
+                data = json.loads(content, object_pairs_hook=_unique_object) if content is not None else {}
+            except json.JSONDecodeError:
+                raise CredentialStoreError("macOS Keychain item is not valid JSON") from None
             if self.agent == "codex":
                 if content is None:
                     return {}, {}
@@ -143,20 +166,22 @@ class CredentialStore:
                     or data.get("url") != LOGIN_URL
                     or not isinstance(data.get("client_id"), str)
                 ):
-                    raise ValueError("Unrecognized Codex Keychain item")
+                    raise CredentialStoreError("macOS Keychain item is not a recognized Codex credential")
                 return {}, {self.entry_key: data}
             if isinstance(data, dict) and "keychainOverflow" in data:
-                raise ValueError("Cannot merge a split Claude Keychain item")
+                raise CredentialStoreError("Claude uses a split macOS Keychain item that cannot be merged")
         else:
             data = self._file_data()
         if not isinstance(data, dict):
-            raise ValueError("Expected a credential object")
+            raise CredentialStoreError("credential store JSON is not an object")
         if self.section and data and CLAUDE_CREDENTIAL_FIELDS.isdisjoint(data):
-            raise ValueError("Unrecognized Claude credential file")
+            raise CredentialStoreError("credential store is not a recognized Claude credential document")
         entries = data.setdefault(self.section, {}) if self.section else data
         if not isinstance(entries, dict) or any(
             not isinstance(entry, dict) or (entry and self.fields.isdisjoint(entry)) for entry in entries.values()
         ):
+            if self.section == "mcpOAuth":
+                raise CredentialStoreError("Claude credential store contains an unrecognized mcpOAuth section")
             raise ValueError("Unrecognized credential store")
         if self.agent == "codex" and any(
             not all(isinstance(entry.get(field), str) for field in self.fields) for entry in entries.values()
@@ -199,7 +224,7 @@ class CredentialStore:
         data, entries = self.read()
         matching = self.matching_keys(entries)
         if matching and not force:
-            raise ValueError("Parallel credentials already exist")
+            raise CredentialStoreError("Parallel credentials now exist (use --force to replace them)")
         if self.agent == "codex" and self.keychain:
             self.keychain.write(
                 json.dumps(
@@ -239,25 +264,25 @@ class CredentialStore:
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     data = dict(pairs)
     if len(data) != len(pairs):
-        raise ValueError("Duplicate credential file keys")
+        raise CredentialStoreError("credential store JSON contains duplicate keys")
     return data
 
 
 def _default_keychain() -> str:
-    result = subprocess.run(
-        ["/usr/bin/security", "default-keychain", "-d", "user"], capture_output=True, encoding="utf-8", timeout=15
-    )
+    result = _run_security("find the default user Keychain", ["default-keychain", "-d", "user"])
     match = re.fullmatch(r'"(/[^"\x00\r\n]+)"', result.stdout.strip())
-    if result.returncode or not match:
-        raise OSError("No default user Keychain")
+    if result.returncode:
+        raise CredentialStoreError(f"could not find the default user Keychain (security exit {result.returncode})")
+    if not match:
+        raise CredentialStoreError("security did not report a recognized default user Keychain")
     return match[1]
 
 
-def _claude_keychain() -> MacKeychainItem | None:
+def _claude_keychain() -> MacKeychainItem:
     if os.environ.get("CLAUDE_CODE_CUSTOM_OAUTH_URL") or any(
         os.environ.get(name) for name in ("USE_LOCAL_OAUTH", "USE_STAGING_OAUTH")
     ):
-        return None
+        raise CredentialStoreError("Claude uses a non-default OAuth environment")
     directory = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR", os.environ.get("CLAUDE_CONFIG_DIR", ""))
     service = "Claude Code-credentials"
     if directory:
@@ -297,8 +322,6 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
                 codex_auto=mode == "auto" and keychain is not None,
             )
         keychain = _claude_keychain() if sys.platform == "darwin" else None
-        if sys.platform == "darwin" and keychain is None:
-            return None
         dir_var = "CLAUDE_CONFIG_DIR"
         if keychain and "CLAUDE_SECURESTORAGE_CONFIG_DIR" in os.environ:
             dir_var = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
@@ -468,7 +491,10 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
             if not store.writable():
                 raise PermissionError
             matching = store.matching_keys(entries)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        except CredentialStoreError as exc:
+            _sign_in(config.name, str(exc))
+            continue
+        except (OSError, ValueError):
             _sign_in(config.name, "could not read a recognized credential store")
             continue
         if matching and not force:
@@ -491,7 +517,9 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
     for store in stores:
         try:
             store.write(key, force)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        except CredentialStoreError as exc:
+            _sign_in(store.agent, str(exc))
+        except (OSError, ValueError):
             _sign_in(store.agent, "could not safely update the credential store")
 
 

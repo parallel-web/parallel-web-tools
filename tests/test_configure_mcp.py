@@ -304,8 +304,14 @@ def test_macos_seeds_both_keychain_items(setup, keychain, mode):
     assert json.loads(keychain.items[claude]) == original
 
 
-@pytest.mark.parametrize("content", ["{broken", '{"claudeAiOauth": {}, "keychainOverflow": {"slot": "a"}}'])
-def test_macos_preserves_unsupported_claude_item(setup, keychain, monkeypatch, content):
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ("{broken", "macOS Keychain item is not valid JSON"),
+        ('{"claudeAiOauth": {}, "keychainOverflow": {"slot": "a"}}', "Claude uses a split macOS Keychain item"),
+    ],
+)
+def test_macos_preserves_unsupported_claude_item(setup, keychain, monkeypatch, content, reason):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(setup.home / "claude"))
     monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/Users/fixture-user/Claude Profile")
     digest = sha256(b"/Users/fixture-user/Claude Profile").hexdigest()[:8]
@@ -315,10 +321,56 @@ def test_macos_preserves_unsupported_claude_item(setup, keychain, monkeypatch, c
     result = setup.run(main, ["configure-mcp", "claude", "--force"])
 
     assert result.exit_code == 0, result.output
+    assert reason in result.output
     assert "claude mcp login parallel" in result.output
     assert keychain.items == {item: content}
     assert keychain.writes == []
     setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("exit", "could not update the macOS Keychain item (security exit 51)"),
+        ("timeout", "timed out trying to update the macOS Keychain item"),
+        ("changed", "macOS Keychain item is not valid JSON"),
+        ("length", "merged macOS Keychain item exceeds the security stdin command limit"),
+    ],
+)
+def test_macos_claude_reports_write_failure_without_secrets(setup, keychain, monkeypatch, failure, reason):
+    item = ("Claude Code-credentials", "fixture-user")
+    store_secret = "private-claude-token"
+    secret = store_secret * 220 if failure == "length" else store_secret
+    original = json.dumps({"claudeAiOauth": {"accessToken": secret}})
+    keychain.items[item] = original
+    run_security = mcp.subprocess.run
+    reads = 0
+
+    def run(args, **kwargs):
+        nonlocal reads
+        if args[1:3] == ["find-generic-password", "-w"]:
+            reads += 1
+            if reads == 2 and failure == "changed":
+                return mcp.subprocess.CompletedProcess(args, 0, stdout="not JSON " + store_secret)
+        if args[1:] == ["-i"]:
+            if failure == "exit":
+                return mcp.subprocess.CompletedProcess(args, 51, stdout="", stderr=kwargs["input"])
+            if failure == "timeout":
+                raise mcp.subprocess.TimeoutExpired(args, 15, stderr=kwargs["input"])
+        return run_security(args, **kwargs)
+
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+    result = setup.run(main, ["configure-mcp", "claude", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert reason in result.output
+    assert "claude mcp login parallel" in result.output
+    assert store_secret not in result.output
+    assert "fixture-mcp-key" not in result.output
+    assert keychain.items == {item: original}
+    assert keychain.writes == []
+    assert reads == 2
+    setup.mint.assert_called_once()
 
 
 def test_macos_codex_leaves_encrypted_secrets_backend_alone(setup, keychain):
