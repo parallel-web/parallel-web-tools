@@ -130,7 +130,6 @@ class OpenCodeConfig(AgentConfig):
     has_envelope: bool = False
 
     def validate_keys(self) -> None:
-        # Substitutions may change the effective MCP map or server names.
         if not _OPENCODE_SUBSTITUTION.search(self.source):
             return
         root = _json5_members(self.source, _json5_trivia_end(self.source, 0))
