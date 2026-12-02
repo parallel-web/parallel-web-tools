@@ -1374,8 +1374,8 @@ def images_search(query: tuple[str, ...], objective: str | None, mode: str | Non
         console.print(f"[bold green]Found {len(results)} image results[/bold green]\n")
         for i, image in enumerate(results, 1):
             console.print(Text(f"{i}. {image['title']}", style="bold cyan"))
-            console.print(f"   Image: {image['image_url']}", markup=False, soft_wrap=True)
-            console.print(f"   Source: {image['source_page_url']}", markup=False, soft_wrap=True)
+            console.print(f"   Image: {image['image_url']}", markup=False, emoji=False, soft_wrap=True)
+            console.print(f"   Source: {image['source_page_url']}", markup=False, emoji=False, soft_wrap=True)
             width, height = image.get("width"), image.get("height")
             if width is not None and height is not None:
                 console.print(f"   {width} x {height} px", style="dim")

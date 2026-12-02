@@ -1285,8 +1285,8 @@ class TestImagesSearch:
     def response(self, mock_cli_client):
         image = {
             "title": "Golden [Gate] Bridge",
-            "image_url": "https://example.com/bridge.jpg",
-            "source_page_url": "https://example.com/bridge",
+            "image_url": "https://example.com:8443/photos/:bridge_at_night:/bridge.jpg",
+            "source_page_url": "https://example.com:8443/:bridge_at_night:/bridge",
         }
         response = {
             "search_id": "search_images",
@@ -1316,8 +1316,8 @@ class TestImagesSearch:
         assert result.exit_code == 0, result.output
         assert mock_cli_client.post.call_args.kwargs["body"] == {"search_queries": ["Golden Gate"]}
         assert "Golden [Gate] Bridge" in result.stdout
-        assert "Image: https://example.com/bridge.jpg\n" in result.stdout
-        assert "Source: https://example.com/bridge\n" in result.stdout
+        assert f"Image: {response['results'][0]['image_url']}\n" in result.stdout
+        assert f"Source: {response['results'][0]['source_page_url']}\n" in result.stdout
         assert "1920 x 1080 px" in result.stdout
         assert "Width: 800 px" in result.stdout
         assert "Height: 640 px" in result.stdout
