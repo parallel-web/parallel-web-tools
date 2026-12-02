@@ -1380,7 +1380,6 @@ def images_search(query: tuple[str, ...], objective: str | None, mode: str | Non
         if not output_json:
             console.print("[dim]Searching...[/dim]\n")
 
-        # The current SDK release does not expose client.images.search.
         result = client.post("/v1/images/search", cast_to=dict[str, Any], body=body)
         record_body_warnings(result.get("warnings"), endpoint="images/search")
         if output_json:
