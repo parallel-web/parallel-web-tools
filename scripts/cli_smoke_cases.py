@@ -9,6 +9,7 @@ CONTROL_TOKEN = "cli-smoke-control"
 BEARER = ("Authorization", f"Bearer {CONTROL_TOKEN}")
 URL = "https://example.com/"
 QUERY = "IANA example domains"
+IMAGE_QUERY = "Golden Gate Bridge sunset"
 CONTENT = "Example Domain (CLI smoke fixture)"
 WEB_ARGS = {
     "search": ("--query", QUERY, "--mode", "fast", "--max-results", "1"),
@@ -93,6 +94,37 @@ def web_cases() -> tuple[Case, ...]:
             Case(command, (command, *args, "--json"), (Exchange("POST", f"/v1/{route}", reply, body),), expected)
         )
     return tuple(result)
+
+
+def images_case() -> Case:
+    panorama = "Golden Gate Bridge panorama"
+    objective = "Show the full span"
+    body = {"search_queries": [IMAGE_QUERY, panorama], "objective": objective, "mode": "fast"}
+    reply = {
+        "search_id": "search_images_smoke",
+        "session_id": "session_images_smoke",
+        "results": [
+            {"title": "Golden Gate Bridge", "image_url": f"{URL}bridge.jpg", "source_page_url": URL, "width": 1920},
+        ],
+    }
+    return Case(
+        "images search",
+        (
+            "images",
+            "search",
+            "--query",
+            IMAGE_QUERY,
+            "--query",
+            panorama,
+            "--objective",
+            objective,
+            "--mode",
+            "fast",
+            "--json",
+        ),
+        (Exchange("POST", "/v1/images/search", reply, body),),
+        reply,
+    )
 
 
 def decide_case() -> Case:
@@ -534,6 +566,7 @@ def skills_cases(endpoint: str) -> tuple[Case, ...]:
 def cases(endpoint: str) -> tuple[Case, ...]:
     return (
         *web_cases(),
+        images_case(),
         decide_case(),
         *research_cases(),
         *account_cases(endpoint),

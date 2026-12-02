@@ -1280,6 +1280,65 @@ class TestDecideCommand:
         assert json.loads(result.output) == {"error": {"message": "Decisions unavailable", "type": "RuntimeError"}}
 
 
+class TestImagesSearch:
+    @pytest.fixture
+    def response(self, mock_cli_client):
+        image = {
+            "title": "Golden [Gate] Bridge",
+            "image_url": "https://example.com/bridge.jpg",
+            "source_page_url": "https://example.com/bridge",
+        }
+        response = {
+            "search_id": "search_images",
+            "session_id": "session_images",
+            "results": [
+                {**image, "width": 1920, "height": 1080},
+                {**image, "width": 800, "height": None},
+                {**image, "height": 640},
+                image,
+            ],
+            "warnings": None,
+            "usage": [{"name": "sku_image_search", "count": 1}],
+        }
+        mock_cli_client.post.return_value = response
+        return response
+
+    def test_preserves_response_json(self, runner, mock_cli_client, response):
+        result = runner.invoke(main, ["images", "search", "--query", "Golden Gate", "--mode", "advanced", "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == response
+        assert mock_cli_client.post.call_args.kwargs["body"] == {"search_queries": ["Golden Gate"], "mode": "advanced"}
+
+    def test_renders_urls_and_available_dimensions(self, runner, mock_cli_client, response):
+        result = runner.invoke(main, ["images", "search", "--query", "Golden Gate"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_cli_client.post.call_args.kwargs["body"] == {"search_queries": ["Golden Gate"]}
+        assert "Golden [Gate] Bridge" in result.stdout
+        assert "Image: https://example.com/bridge.jpg\n" in result.stdout
+        assert "Source: https://example.com/bridge\n" in result.stdout
+        assert "1920 x 1080 px" in result.stdout
+        assert "Width: 800 px" in result.stdout
+        assert "Height: 640 px" in result.stdout
+        assert "None" not in result.stdout
+
+    @pytest.mark.parametrize("args", [["--objective", "A bridge"], ["--query", "bridge", "--mode", "turbo"]])
+    def test_rejects_invalid_input_before_request(self, runner, mock_cli_client, args):
+        result = runner.invoke(main, ["images", "search", *args])
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        mock_cli_client.post.assert_not_called()
+
+    def test_uses_standard_json_api_error(self, runner, mock_cli_client):
+        mock_cli_client.post.side_effect = RuntimeError("Image search unavailable")
+
+        result = runner.invoke(main, ["images", "search", "--query", "bridge", "--json"])
+
+        assert result.exit_code == EXIT_API_ERROR
+        assert json.loads(result.stdout) == {"error": {"message": "Image search unavailable", "type": "RuntimeError"}}
+
+
 class TestSearchCommandMocked:
     """Tests for the search command with mocked Parallel SDK."""
 

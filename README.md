@@ -74,6 +74,8 @@ parallel-cli
 ├── login                   # Device OAuth login (single command)
 ├── logout                  # Remove stored credentials
 ├── search                  # Web search
+├── images                  # Image search commands
+│   └── search              # Find images and their source pages
 ├── decide                  # Answer yes/no, choice, and score questions using web evidence
 ├── extract / fetch         # Extract content from URLs
 ├── research                # Deep research commands
@@ -151,7 +153,14 @@ parallel-cli search -q "bitcoin price" --after-date 2026-01-01 --json
 
 # Search specific domains
 parallel-cli search "SEC filings for Apple" --include-domains sec.gov --json
+
+# Find images and their source pages
+parallel-cli images search --query "Golden Gate Bridge sunset" --query "Golden Gate Bridge panorama" --json
 ```
+
+Image search requires at least one `--query`. Add `--objective` to refine the
+results or `--mode fast` for lower latency. The default mode is `advanced`.
+See the [Images API quickstart](https://docs.parallel.ai/image-search/image-search-quickstart).
 
 ### 3. Extract Content from URLs
 

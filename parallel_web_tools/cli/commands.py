@@ -1334,6 +1334,61 @@ def search(
 
 
 # =============================================================================
+# Images Commands
+# =============================================================================
+
+
+@main.group()
+def images():
+    """Image search commands."""
+
+
+@images.command(name="search")
+@click.option("--query", multiple=True, required=True, help="Keyword query (repeatable, first 3 queries are used)")
+@click.option("--objective", help="Natural-language description of the images you want")
+@click.option("--mode", type=click.Choice(["fast", "advanced"]), help="Search mode (API default: advanced)")
+@click.option("--json", "output_json", is_flag=True, help="Output as JSON")
+def images_search(query: tuple[str, ...], objective: str | None, mode: str | None, output_json: bool):
+    """Search the web for images."""
+    body: dict[str, Any] = {"search_queries": list(query)}
+    if objective is not None:
+        body["objective"] = objective
+    if mode is not None:
+        body["mode"] = mode
+
+    try:
+        from parallel_web_tools.core.auth import get_client
+
+        client = get_client(source="cli")
+        if not output_json:
+            console.print("[dim]Searching...[/dim]\n")
+
+        # The current SDK release does not expose client.images.search.
+        result = client.post("/v1/images/search", cast_to=dict[str, Any], body=body)
+        record_body_warnings(result.get("warnings"), endpoint="images/search")
+        if output_json:
+            write_json_output(result, None, output_json)
+            return
+
+        results = result["results"]
+        console.print(f"[bold green]Found {len(results)} image results[/bold green]\n")
+        for i, image in enumerate(results, 1):
+            console.print(Text(f"{i}. {image['title']}", style="bold cyan"))
+            console.print(f"   Image: {image['image_url']}", markup=False, soft_wrap=True)
+            console.print(f"   Source: {image['source_page_url']}", markup=False, soft_wrap=True)
+            width, height = image.get("width"), image.get("height")
+            if width is not None and height is not None:
+                console.print(f"   {width} x {height} px", style="dim")
+            elif width is not None:
+                console.print(f"   Width: {width} px", style="dim")
+            elif height is not None:
+                console.print(f"   Height: {height} px", style="dim")
+            console.print()
+    except Exception as e:
+        _handle_error(e, output_json=output_json)
+
+
+# =============================================================================
 # Decide Command
 # =============================================================================
 
