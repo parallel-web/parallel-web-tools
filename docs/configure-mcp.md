@@ -36,4 +36,6 @@ Each setup run gives its new key a unique name. If no agent saves the new key, t
 
 When you need to sign in yourself, the command prints the next step. On macOS, the command can set up Claude Code automatically if its existing sign-in data can be updated safely. Otherwise, run `claude mcp login parallel`. For Codex, run `codex mcp login parallel` when prompted. The command can set up Codex sign-in automatically if Codex is already configured to save sign-in details to a file.
 
+On macOS, if the generated update command exceeds 4,032 bytes, automatic setup follows Claude Code by passing the full sign-in document to `security -X` as reversible hex. Other local processes may briefly see those arguments, including your Claude login and other MCP credentials.
+
 If you're logged out or using API-key authentication, the command configures the unauthenticated, rate-limited free MCP. It does not copy your API key into the agents. To switch to authenticated MCP, unset `PARALLEL_API_KEY` if set, run `parallel-cli login`, and rerun `configure-mcp` with `--force`.

@@ -114,21 +114,24 @@ class ClaudeKeychainItem:
             raise ValueError("Unsupported Claude credential document")
         return data
 
-    def command(self, data: dict[str, Any]) -> str:
+    def write(self, data: dict[str, Any]) -> None:
         value = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii").hex()
         command = f'add-generic-password -U -a "{self.account}" -s "{self.service}" -X "{value}"\n'
-        if len(command) >= 4096:
-            raise ValueError("Claude credential update exceeds the stdin limit")
-        return command
-
-    def write(self, data: dict[str, Any]) -> None:
-        self._security(["-i"], command=self.command(data))
+        if len(command) <= 4032:
+            self._security(["-i"], command=command)
+        else:
+            self._security(["add-generic-password", "-U", "-a", self.account, "-s", self.service, "-X", value])
 
     @staticmethod
     def _security(args: list[str], *, command: str | None = None) -> str:
         try:
             result = subprocess.run(
-                ["/usr/bin/security", *args], input=command, capture_output=True, encoding="utf-8", timeout=15
+                ["/usr/bin/security", *args],
+                input=command,
+                stdin=subprocess.DEVNULL if command is None else None,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=15,
             )
         except subprocess.TimeoutExpired:
             raise OSError("security timed out") from None
@@ -214,11 +217,9 @@ class CredentialStore:
             return None
         if not keychain:
             return partial(self.write, force=force)
-        self._merge_key(entries, matching, "")
-        keychain.command(data)
 
         def save(key: str) -> None:
-            self._merge_key(entries, [self.entry_key], key)
+            self._merge_key(entries, matching, key)
             keychain.write(data)
 
         return save

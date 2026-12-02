@@ -251,6 +251,7 @@ def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatc
     run.assert_called_once_with(
         ["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", "Claude Code-credentials"],
         input=None,
+        stdin=mcp.subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         timeout=15,
@@ -278,7 +279,8 @@ def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
     setup.delete.assert_not_called()
 
 
-def test_macos_claude_updates_only_parallel_with_one_read_and_one_stdin_write(setup, monkeypatch):
+@pytest.mark.parametrize("command_length", [4032, 4034])
+def test_macos_claude_updates_only_parallel_with_one_read_and_one_write(setup, monkeypatch, command_length):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
@@ -286,7 +288,7 @@ def test_macos_claude_updates_only_parallel_with_one_read_and_one_stdin_write(se
     monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/tmp/cafe\u0301")
     entry_key = "parallel|5b7bc15bc6d63a24"
     original = {
-        "claudeAiOauth": {"accessToken": "fixture-claude-login"},
+        "claudeAiOauth": {"accessToken": "fixture-claude-login" + "a" * ((command_length - 634) // 2)},
         "mcpOAuth": {
             "other": {"serverName": "café", "accessToken": "fixture-other-token"},
             entry_key: {"serverName": "parallel", "accessToken": "fixture-old-key"},
@@ -311,12 +313,30 @@ def test_macos_claude_updates_only_parallel_with_one_read_and_one_stdin_write(se
     read, write = run.call_args_list
     service = "Claude Code-credentials-0873cca0"
     assert read.args == (["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", service],)
-    assert write.args == (["/usr/bin/security", "-i"],)
     assert read.kwargs["input"] is None
-    prefix, hex_data = write.kwargs["input"].rsplit(' -X "', 1)
-    assert prefix == f'add-generic-password -U -a "fixture-user" -s "{service}"'
-    assert hex_data.endswith('"\n')
-    decoded = bytes.fromhex(hex_data[:-2]).decode("ascii")
+    prefix = f'add-generic-password -U -a "fixture-user" -s "{service}" -X "'
+    if command_length == 4032:
+        assert write.args == (["/usr/bin/security", "-i"],)
+        command = write.kwargs["input"]
+        assert command.startswith(prefix)
+        assert command.endswith('"\n')
+        hex_data = command[len(prefix) : -2]
+    else:
+        assert write.args[0][:-1] == [
+            "/usr/bin/security",
+            "add-generic-password",
+            "-U",
+            "-a",
+            "fixture-user",
+            "-s",
+            service,
+            "-X",
+        ]
+        assert write.kwargs["input"] is None
+        assert write.kwargs["stdin"] == mcp.subprocess.DEVNULL
+        hex_data = write.args[0][-1]
+    assert len(prefix) + len(hex_data) + 2 == command_length
+    decoded = bytes.fromhex(hex_data).decode("ascii")
     expected = original.copy()
     expected["mcpOAuth"] = {
         **original["mcpOAuth"],
@@ -330,10 +350,9 @@ def test_macos_claude_updates_only_parallel_with_one_read_and_one_stdin_write(se
     [
         "not json fixture-other-token",
         '{"claudeAiOauth":{},"keychainOverflow":{}}',
-        json.dumps({"claudeAiOauth": {"accessToken": "a" * 2048}}),
     ],
 )
-def test_macos_claude_does_not_write_unrecognized_split_or_oversized_data(setup, monkeypatch, content):
+def test_macos_claude_does_not_write_unrecognized_or_split_data(setup, monkeypatch, content):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
@@ -350,12 +369,12 @@ def test_macos_claude_does_not_write_unrecognized_split_or_oversized_data(setup,
     setup.delete.assert_not_called()
 
 
-@pytest.mark.parametrize("fails_on_write", [False, True])
-def test_macos_claude_revokes_unstored_key_without_exposing_it(setup, monkeypatch, fails_on_write):
+@pytest.mark.parametrize("oversized", [False, True])
+def test_macos_claude_revokes_unstored_key_without_printing_it(setup, monkeypatch, oversized):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
-    if not fails_on_write:
+    if oversized:
         setup.mint.return_value = replace(setup.mint.return_value, secret="fixture-mcp-key" * 256)
     security = Mock(
         side_effect=[
@@ -369,7 +388,7 @@ def test_macos_claude_revokes_unstored_key_without_exposing_it(setup, monkeypatc
     assert result.exit_code == 0, result.output
     assert "Sign in with: claude mcp login parallel" in result.output
     assert "fixture-mcp-key" not in result.output
-    assert security.call_count == (2 if fails_on_write else 1)
+    assert security.call_count == 2
     _assert_minted_for(setup, "claude")
     setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
 
