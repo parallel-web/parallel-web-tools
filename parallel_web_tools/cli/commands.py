@@ -1744,6 +1744,27 @@ def enrich():
     pass
 
 
+def _read_enrichment_results(target: str, target_is_json: bool, include_basis: bool) -> Any:
+    with open(target) as file:
+        if target_is_json:
+            return json.load(file)
+
+        reader = csv.DictReader(file)
+        if not include_basis:
+            return list(reader)
+
+        # A basis cell can hold citations for every field and list element in a result.
+        field_limit = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(field_limit, os.fstat(file.fileno()).st_size))
+            rows: list[dict[str, Any]] = list(reader)
+        finally:
+            csv.field_size_limit(field_limit)
+        for row in rows:
+            row["_basis"] = json.loads(row["_basis"])
+        return rows
+
+
 @enrich.command(name="run")
 @click.argument("config_file", required=False)
 @click.option("--source-type", type=click.Choice(AVAILABLE_SOURCE_TYPES), help="Data source type")
@@ -1850,12 +1871,18 @@ def enrich_run(
 
             if not output_json:
                 console.print(f"[bold cyan]Running enrichment from {config_file}...[/bold cyan]\n")
-            config = load_schema(config_file)
+            try:
+                config = load_schema(config_file)
+            except FileNotFoundError as e:
+                raise FileNotFoundError(f"Config file not found: {config_file}") from e
         else:
             # After validation, these are guaranteed non-None
             assert source_type is not None
             assert source is not None
             assert target is not None
+
+            if include_basis and source_type not in ("csv", "json"):
+                raise click.UsageError("--include-basis is only supported for CSV and JSON enrichment.")
 
             src_cols = parse_columns(source_columns)
             assert src_cols is not None  # Validated above
@@ -1976,16 +2003,7 @@ def enrich_run(
                     target_is_json = (
                         config["source_type"].lower() == "json" if include_basis else target.endswith(".json")
                     )
-                    with open(target) as f:
-                        if target_is_json:
-                            results_data = json.load(f)
-                        else:
-                            # CSV target - convert to list of dicts
-                            reader = csv.DictReader(f)
-                            results_data = list(reader)
-                            if include_basis:
-                                for row in results_data:
-                                    row["_basis"] = json.loads(row["_basis"])
+                    results_data = _read_enrichment_results(target, target_is_json, include_basis)
 
                 if results_data is not None:
                     if output_file:

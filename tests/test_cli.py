@@ -2295,6 +2295,76 @@ class TestEnrichBasis:
                 expected["_basis"] = basis[i]
             assert row == expected
 
+    def test_run_reads_large_basis_from_csv(self, runner, tmp_path):
+        target = tmp_path / "target.csv"
+        basis = [
+            {
+                "field": f"executives.{index}",
+                "citations": [{"url": f"https://example.com/team/{index}", "excerpts": ["Example excerpt " * 60]}],
+                "reasoning": "Confirmed on the company website.",
+                "confidence": "high",
+            }
+            for index in range(140)
+        ]
+        payload = json.dumps(basis)
+        assert len(payload) > csv.field_size_limit()
+        with target.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["company", "_basis"])
+            writer.writerow(["Example", payload])
+
+        with mock.patch("parallel_web_tools.cli.commands.run_enrichment_from_dict", return_value=None):
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--data",
+                    '[{"company": "Example"}]',
+                    "--target",
+                    str(target),
+                    "--enriched-columns",
+                    '[{"name": "executives", "description": "Team"}]',
+                    "--include-basis",
+                    "--json",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == [{"company": "Example", "_basis": basis}]
+
+    def test_missing_yaml_keeps_config_file_error(self, runner, tmp_path):
+        config = tmp_path / "missing.yaml"
+        result = runner.invoke(main, ["enrich", "run", str(config), "--json"])
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert json.loads(result.stdout) == {
+            "error": {"message": f"Config file not found: {config}", "type": "FileNotFoundError"},
+        }
+
+    def test_unsupported_source_is_rejected_before_intent_suggestion(self, runner):
+        with mock.patch("parallel_web_tools.cli.commands.suggest_from_intent") as suggest:
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--source-type",
+                    "bigquery",
+                    "--source",
+                    "dataset.inputs",
+                    "--target",
+                    "dataset.outputs",
+                    "--source-columns",
+                    '[{"name": "company", "description": "Name"}]',
+                    "--intent",
+                    "Find the executive team",
+                    "--include-basis",
+                    "--json",
+                ],
+            )
+        suggest.assert_not_called()
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "only supported for CSV and JSON enrichment" in json.loads(result.stdout)["error"]["message"]
+
     @pytest.mark.parametrize("output_mode", ["stdout", "file", "legacy"])
     def test_poll_recovers_basis_from_existing_group(self, runner, tmp_path, task_group, output_mode):
         group_id, companies, basis = task_group
