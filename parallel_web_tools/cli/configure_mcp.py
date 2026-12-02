@@ -81,11 +81,6 @@ class AgentConfig:
         self.servers["parallel"] = entry
         self._save()
 
-    def remove_parallel(self) -> None:
-        self._clear_alternate()
-        del self.servers["parallel"]
-        self._save()
-
     def _clear_alternate(self) -> None:
         if self.alternate_servers is not None:
             self.alternate_servers.pop("parallel", None)
@@ -117,10 +112,10 @@ class ClaudeKeychainItem:
     def write(self, data: dict[str, Any]) -> None:
         value = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii").hex()
         command = f'add-generic-password -U -a "{self.account}" -s "{self.service}" -X "{value}"\n'
-        if len(command) <= 4032:
-            self._security(["-i"], command=command)
-        else:
-            self._security(["add-generic-password", "-U", "-a", self.account, "-s", self.service, "-X", value])
+        # Keep the shared credential document out of process arguments.
+        if len(command) > 4032:
+            raise ValueError("Claude credential update exceeds the security stdin limit")
+        self._security(["-i"], command=command)
 
     @staticmethod
     def _security(args: list[str], *, command: str | None = None) -> str:
@@ -179,7 +174,7 @@ class CredentialStore:
         parent = next(parent for parent in self.path.resolve().parents if parent.exists())
         return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
 
-    def matching_keys(self, entries: dict[str, Any]) -> list[str]:
+    def matching_keys(self, entries: dict[str, Any], *, include_legacy: bool = False) -> list[str]:
         if self.agent != "codex":
             if (
                 self.agent == "opencode"
@@ -187,7 +182,11 @@ class CredentialStore:
                 and entries[self.entry_key].get("serverUrl") != LOGIN_URL
             ):
                 raise ValueError("OpenCode credentials belong to another server URL")
-            return [self.entry_key] if self.entry_key in entries else []
+            if self.entry_key in entries:
+                return [self.entry_key]
+            if self.agent == "pi" and include_legacy and LOGIN_URL in entries:
+                return [LOGIN_URL]
+            return []
         matches = [
             key
             for key, entry in entries.items()
@@ -201,30 +200,9 @@ class CredentialStore:
 
     def write(self, key: str, force: bool) -> None:
         data, entries = self.read()
-        matching = self.matching_keys(entries)
+        matching = self.matching_keys(entries, include_legacy=not force)
         if matching and not force:
             raise ValueError("Parallel credentials already exist")
-        self._merge_key(entries, matching, key)
-        _write_private(self.path, json.dumps(data, indent=2) + "\n")
-
-    def prepare_write(self, force: bool) -> Callable[[str], None] | None:
-        data, entries = self.read()
-        matching = self.matching_keys(entries)
-        keychain = self.keychain
-        if not keychain and not self.writable():
-            raise PermissionError
-        if matching and not force:
-            return None
-        if not keychain:
-            return partial(self.write, force=force)
-
-        def save(key: str) -> None:
-            self._merge_key(entries, matching, key)
-            keychain.write(data)
-
-        return save
-
-    def _merge_key(self, entries: dict[str, Any], matching: list[str], key: str) -> None:
         if self.agent == "codex":
             entry: dict[str, Any] = {
                 "server_name": "parallel",
@@ -242,6 +220,19 @@ class CredentialStore:
         for entry_key in matching:
             del entries[entry_key]
         entries[self.entry_key] = entry
+        if self.keychain:
+            self.keychain.write(data)
+        else:
+            _write_private(self.path, json.dumps(data, indent=2) + "\n")
+
+    def prepare_write(self, force: bool) -> Callable[[str], None] | None:
+        _, entries = self.read()
+        matching = self.matching_keys(entries, include_legacy=not force)
+        if not self.keychain and not self.writable():
+            raise PermissionError
+        if matching and not force:
+            return None
+        return partial(self.write, force=force)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -486,7 +477,7 @@ def _agent_version(name: str) -> tuple[int, int, int] | None:
     return None
 
 
-def _load_config(name: str, path: Path, *, nested_opencode: bool = False) -> AgentConfig:
+def _load_config(name: str, path: Path) -> AgentConfig:
     try:
         content = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -503,23 +494,17 @@ def _load_config(name: str, path: Path, *, nested_opencode: bool = False) -> Age
         raise ValueError("Expected an object")
     parent_key = {"codex": "mcp_servers", "opencode": "mcp"}.get(name, "mcpServers")
     servers = _mapping(data, parent_key)
-    if name == "opencode" and nested_opencode:
-        nested = _mapping(servers, "servers") if "servers" in servers else None
-        if nested is not None and not any(
-            key in nested and not isinstance(nested[key], MutableMapping) for key in ("type", "enabled")
-        ):
+    if name == "opencode" and "servers" in servers:
+        nested = _mapping(servers, "servers")
+        if not any(key in nested and not isinstance(nested[key], MutableMapping) for key in ("type", "enabled")):
             # OpenCode prefers the flat entry when both layouts define the same name.
             if "parallel" in servers:
                 return AgentConfig(name, path, data, servers, nested)
             return AgentConfig(name, path, data, nested)
-        if "parallel" not in servers and "servers" not in servers:
-            servers = _mapping(servers, "servers")
     return AgentConfig(name, path, data, servers)
 
 
-def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list[AgentConfig]]:
-    version = _agent_version("opencode")
-    nested = version is None or version >= (1, 19, 6)
+def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list[Path]]:
     # Keep the last precedence position when multiple paths refer to the same file.
     paths = list(dict.fromkeys(path.resolve() for path in reversed(layers)))
     default = default.resolve()
@@ -528,12 +513,12 @@ def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list
     configs = []
     for path in reversed(paths):
         try:
-            configs.append(_load_config("opencode", path, nested_opencode=nested))
+            configs.append(_load_config("opencode", path))
         except (OSError, ValueError) as exc:
             raise InvalidOpenCodeConfig(path) from exc
     existing = [config for config in configs if "parallel" in config.servers]
     if existing:
-        return existing[-1], existing[:-1]
+        return existing[-1], [config.path for config in existing[:-1]]
     return next(config for config in configs if config.path == default), []
 
 
@@ -680,25 +665,27 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             entry = config.servers["parallel"]
             if isinstance(entry, MutableMapping) and LOGIN_URL in (entry.get("url"), entry.get("serverUrl")):
                 _desktop_sign_in(targets)
+        elif shadowed:
+            files = ", ".join(str(file) for file in [*shadowed, config.path])
+            click.echo(
+                f"{label}: Parallel MCP is defined in multiple files ({files}). "
+                "Keep the Parallel entry in one file, then retry with --force.",
+                err=True,
+            )
+            failed = True
         else:
-            pending.append((config, targets, shadowed))
+            pending.append((config, targets))
     if pending:
-        token = _control_token() if any(config.name in targets for config, targets, _ in pending) else None
+        token = _control_token() if any(config.name in targets for config, targets in pending) else None
         configured = []
-        for config, targets, shadowed in pending:
+        for config, targets in pending:
             label = ", ".join(targets)
             cli = config.name in targets
             url = LOGIN_URL if token or not cli else MCP_URL
             try:
-                # OpenCode deep-merges settings. Remove old headers and OAuth
-                # settings from lower layers before installing the replacement.
-                for old in shadowed:
-                    path = old.path
-                    old.remove_parallel()
-                path = config.path
                 config.write(url)
             except (OSError, ValueError, TOMLKitError):
-                click.echo(f"{label}: could not write configuration at {path}.", err=True)
+                click.echo(f"{label}: could not write configuration at {config.path}.", err=True)
                 failed = True
             else:
                 click.echo(f"{label}: configured Parallel MCP in {config.path}.")

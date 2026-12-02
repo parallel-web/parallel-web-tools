@@ -64,7 +64,7 @@ def _assert_minted_for(setup, agents):
         ("claude", ".claude.json", ("mcpServers",), "url", {"type": "http"}),
         ("antigravity", ".gemini/config/mcp_config.json", ("mcpServers",), "serverUrl", {}),
         ("pi", ".pi/agent/mcp.json", ("mcpServers",), "url", {}),
-        ("opencode", ".config/opencode/opencode.json", ("mcp", "servers"), "url", {"type": "remote", "oauth": False}),
+        ("opencode", ".config/opencode/opencode.json", ("mcp",), "url", {"type": "remote", "oauth": False}),
     ],
 )
 def test_free_configuration_for_each_agent(setup, agent, relative, nesting, url_field, attrs):
@@ -196,7 +196,7 @@ def test_oauth_native_store(setup, monkeypatch, agent, path, store, entry_key, e
     assert "fixture-mcp-key" not in (setup.home / path).read_text()
     assert mcp.LOGIN_URL in (setup.home / path).read_text()
     if agent == "opencode":
-        assert json.loads((setup.home / path).read_text())["mcp"]["servers"]["parallel"] == {
+        assert json.loads((setup.home / path).read_text())["mcp"]["parallel"] == {
             "type": "remote",
             "url": mcp.LOGIN_URL,
         }
@@ -280,7 +280,7 @@ def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
 
 
 @pytest.mark.parametrize("command_length", [4032, 4034])
-def test_macos_claude_updates_only_parallel_with_one_read_and_one_write(setup, monkeypatch, command_length):
+def test_macos_claude_updates_latest_credentials_only_via_stdin(setup, monkeypatch, command_length):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
@@ -294,53 +294,50 @@ def test_macos_claude_updates_only_parallel_with_one_read_and_one_write(setup, m
             entry_key: {"serverName": "parallel", "accessToken": "fixture-old-key"},
         },
     }
+    before_mint = {**original, "claudeAiOauth": {"accessToken": "fixture-older-login"}}
     run = Mock(
         side_effect=[
+            SimpleNamespace(returncode=0, stdout=json.dumps(before_mint)),
             SimpleNamespace(returncode=0, stdout=json.dumps(original).encode().hex() + "\n"),
             SimpleNamespace(returncode=0, stdout=""),
         ]
     )
     monkeypatch.setattr(mcp.subprocess, "run", run)
     result = setup.run(main, ["configure-mcp", "claude", "--force"])
+
     assert result.exit_code == 0, result.output
-    assert "claude mcp login parallel" not in result.output
     assert all(
         secret not in result.output for secret in ("fixture-claude-login", "fixture-other-token", "fixture-mcp-key")
     )
     _assert_minted_for(setup, "claude")
-    setup.delete.assert_not_called()
-    assert run.call_count == 2
-    read, write = run.call_args_list
     service = "Claude Code-credentials-0873cca0"
-    assert read.args == (["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", service],)
-    assert read.kwargs["input"] is None
+    reads = run.call_args_list[:2]
+    for read in reads:
+        assert read.args == (["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", service],)
+        assert read.kwargs["input"] is None
+    if command_length > 4032:
+        assert run.call_count == 2
+        assert "Sign in with: claude mcp login parallel" in result.output
+        setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
+        return
+
+    assert run.call_count == 3
+    assert "claude mcp login parallel" not in result.output
+    setup.delete.assert_not_called()
+    write = run.call_args_list[2]
+    assert write.args == (["/usr/bin/security", "-i"],)
     prefix = f'add-generic-password -U -a "fixture-user" -s "{service}" -X "'
-    if command_length == 4032:
-        assert write.args == (["/usr/bin/security", "-i"],)
-        command = write.kwargs["input"]
-        assert command.startswith(prefix)
-        assert command.endswith('"\n')
-        hex_data = command[len(prefix) : -2]
-    else:
-        assert write.args[0][:-1] == [
-            "/usr/bin/security",
-            "add-generic-password",
-            "-U",
-            "-a",
-            "fixture-user",
-            "-s",
-            service,
-            "-X",
-        ]
-        assert write.kwargs["input"] is None
-        assert write.kwargs["stdin"] == mcp.subprocess.DEVNULL
-        hex_data = write.args[0][-1]
-    assert len(prefix) + len(hex_data) + 2 == command_length
-    decoded = bytes.fromhex(hex_data).decode("ascii")
-    expected = original.copy()
-    expected["mcpOAuth"] = {
-        **original["mcpOAuth"],
-        entry_key: {"serverName": "parallel", "serverUrl": mcp.LOGIN_URL, "accessToken": "fixture-mcp-key"},
+    command = write.kwargs["input"]
+    assert command.startswith(prefix)
+    assert command.endswith('"\n')
+    assert len(command) == command_length
+    decoded = bytes.fromhex(command[len(prefix) : -2]).decode("ascii")
+    expected = {
+        **original,
+        "mcpOAuth": {
+            **original["mcpOAuth"],
+            entry_key: {"serverName": "parallel", "serverUrl": mcp.LOGIN_URL, "accessToken": "fixture-mcp-key"},
+        },
     }
     assert json.loads(decoded) == expected
 
@@ -379,6 +376,7 @@ def test_macos_claude_revokes_unstored_key_without_printing_it(setup, monkeypatc
     security = Mock(
         side_effect=[
             SimpleNamespace(returncode=0, stdout='{"claudeAiOauth":{}}'),
+            SimpleNamespace(returncode=0, stdout='{"claudeAiOauth":{}}'),
             SimpleNamespace(returncode=1, stdout="fixture-mcp-key"),
         ]
     )
@@ -388,7 +386,7 @@ def test_macos_claude_revokes_unstored_key_without_printing_it(setup, monkeypatc
     assert result.exit_code == 0, result.output
     assert "Sign in with: claude mcp login parallel" in result.output
     assert "fixture-mcp-key" not in result.output
-    assert security.call_count == 2
+    assert security.call_count == (2 if oversized else 3)
     _assert_minted_for(setup, "claude")
     setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
 
@@ -446,7 +444,7 @@ def test_mint_failure_uses_agent_oauth(setup):
     assert "fixture-sensitive-response" not in result.output
     setup.delete.assert_not_called()
     config = json.loads((setup.home / ".config/opencode/opencode.json").read_text())
-    assert config["mcp"]["servers"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
+    assert config["mcp"]["parallel"] == {"url": f"{mcp.MCP_URL}?login", "type": "remote"}
 
 
 def test_claude_force_reports_mint_failure_without_changing_file_store(setup, monkeypatch):
@@ -698,17 +696,13 @@ def test_invalid_config_is_not_overwritten_even_with_force(setup):
     setup.control.assert_not_called()
 
 
-def test_legacy_opencode_config_preserves_other_entries(setup, monkeypatch):
-    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/opencode" if name == "opencode" else None)
-    version = Mock(return_value=SimpleNamespace(stdout="1.9.0\n"))
-    monkeypatch.setattr(mcp.subprocess, "run", version)
+def test_flat_opencode_config_preserves_other_entries(setup, monkeypatch):
     monkeypatch.setenv("PARALLEL_API_KEY", "fixture-env-key")
     path = setup.home / ".config/opencode/opencode.jsonc"
     path.parent.mkdir(parents=True)
     path.write_text('// OpenCode config\n{"mcp": {"other": {"type": "remote", "url": "https://example.com"},},}')
     result = setup.run(main, ["configure-mcp", "opencode"])
     assert result.exit_code == 0, result.output
-    assert "PARALLEL_API_KEY" not in version.call_args.kwargs["env"]
     servers = json.loads(path.read_text())["mcp"]
     assert servers["other"] == {"type": "remote", "url": "https://example.com"}
     assert servers["parallel"] == {"url": mcp.MCP_URL, "type": "remote", "oauth": False}
@@ -732,7 +726,46 @@ def test_opencode_preserves_existing_parallel_in_lower_priority_config(setup):
     setup.control.assert_not_called()
 
 
-def test_opencode_force_replaces_parallel_across_config_layers(setup, monkeypatch):
+def test_opencode_uses_compatible_layout_without_a_client_on_path(setup):
+    path = setup.home / ".config/opencode/opencode.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"autoupdate": false}')
+
+    result = setup.run(main, ["configure-mcp", "--all"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(path.read_text())["mcp"]["parallel"]["url"] == mcp.MCP_URL
+
+
+def test_opencode_multi_file_force_preserves_config_if_replacement_cannot_be_written(setup, monkeypatch):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    lower = directory / "opencode.json"
+    upper = directory / "opencode.jsonc"
+    existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
+    for path in (lower, upper):
+        path.write_text(json.dumps({"mcp": {"parallel": existing}}))
+    before = (lower.read_bytes(), upper.read_bytes())
+    write = mcp._write_private
+
+    def fail_target_write(path, content):
+        if path == upper.resolve():
+            raise PermissionError
+        write(path, content)
+
+    monkeypatch.setattr(mcp, "_write_private", fail_target_write)
+
+    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+
+    assert result.exit_code == 1
+    assert (lower.read_bytes(), upper.read_bytes()) == before
+    assert str(lower.resolve()) in result.output
+    assert str(upper.resolve()) in result.output
+    assert "dummy-only" not in result.output
+    setup.control.assert_not_called()
+
+
+def test_opencode_force_replaces_both_parallel_entries_in_one_file(setup, monkeypatch):
     directory = setup.home / ".config/opencode"
     directory.mkdir(parents=True)
     lower = directory / "config.json"
@@ -741,34 +774,30 @@ def test_opencode_force_replaces_parallel_across_config_layers(setup, monkeypatc
     monkeypatch.setenv("OPENCODE_CONFIG", str(custom))
     existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
     other = {"type": "local", "command": ["example"]}
-    lower.write_text(json.dumps({"mcp": {"parallel": existing, "other": other}}))
-    upper.write_text(json.dumps({"mcp": {"servers": {"parallel": existing, "another": other}}}))
-    custom.write_text(json.dumps({"mcp": {"parallel": existing, "servers": {"parallel": existing}}}))
+    lower.write_text(json.dumps({"mcp": {"other": other}}))
+    upper.write_text(json.dumps({"mcp": {"servers": {"another": other}}}))
+    custom.write_text(json.dumps({"mcp": {"parallel": existing, "servers": {"parallel": existing, "more": other}}}))
+    before = (lower.read_bytes(), upper.read_bytes())
 
     result = setup.run(main, ["configure-mcp", "opencode", "--force"])
 
     assert result.exit_code == 0, result.output
     assert "configured Parallel MCP" in result.output
-    assert json.loads(lower.read_text())["mcp"] == {"other": other}
-    assert json.loads(upper.read_text())["mcp"] == {"servers": {"another": other}}
+    assert (lower.read_bytes(), upper.read_bytes()) == before
     data = json.loads(custom.read_text())["mcp"]
     assert data["parallel"] == {"type": "remote", "url": mcp.MCP_URL, "oauth": False}
-    assert "parallel" not in data["servers"]
+    assert data["servers"] == {"more": other}
 
 
-@pytest.mark.parametrize("failure", ["read", "write"])
-def test_opencode_force_stops_before_replacing_url_if_a_lower_layer_cannot_be_updated(setup, monkeypatch, failure):
+def test_opencode_force_stops_before_replacing_url_if_a_lower_layer_is_invalid(setup):
     directory = setup.home / ".config/opencode"
     directory.mkdir(parents=True)
     lower = directory / "config.json"
     upper = directory / "opencode.jsonc"
     existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
-    lower.write_text(json.dumps({"mcp": {"parallel": existing}}) if failure == "write" else '{"mcp": false}')
+    lower.write_text('{"mcp": false}')
     upper.write_text(json.dumps({"mcp": {"servers": {"parallel": existing}}}))
     before = (lower.read_bytes(), upper.read_bytes())
-    if failure == "write":
-        monkeypatch.setattr(mcp, "_write_private", Mock(side_effect=PermissionError))
-
     result = setup.run(main, ["configure-mcp", "opencode", "--force"])
 
     assert result.exit_code == 1
@@ -794,3 +823,27 @@ def test_opencode_preserves_credentials_for_another_server_url(setup, options):
     assert "unrelated-key" not in result.output
     assert store.read_bytes() == before
     setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_pi_legacy_url_credentials_are_preserved(setup, force):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    store = setup.home / ".pi/agent/mcp-auth.json"
+    store.parent.mkdir(parents=True)
+    existing = {"tokens": {"access_token": "legacy-key", "token_type": "Bearer"}}
+    store.write_text(json.dumps({mcp.LOGIN_URL: existing}))
+    before = store.read_bytes()
+
+    result = setup.run(main, ["configure-mcp", "pi", *(["--force"] if force else [])])
+
+    assert result.exit_code == 0, result.output
+    if force:
+        _assert_minted_for(setup, "pi")
+        entries = json.loads(store.read_text())
+        assert entries[mcp.LOGIN_URL] == existing
+        assert entries[f"mcp__parallel|{mcp.LOGIN_URL}"]["tokens"]["access_token"] == "fixture-mcp-key"
+    else:
+        setup.mint.assert_not_called()
+        assert store.read_bytes() == before
+        assert "kept existing Parallel MCP sign-in" in result.output
