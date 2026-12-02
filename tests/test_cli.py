@@ -1323,7 +1323,15 @@ class TestImagesSearch:
         assert "Height: 640 px" in result.stdout
         assert "None" not in result.stdout
 
-    @pytest.mark.parametrize("args", [["--objective", "A bridge"], ["--query", "bridge", "--mode", "turbo"]])
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--objective", "A bridge"],
+            ["--query", ""],
+            ["--query", " ", "--query", ""],
+            ["--query", "bridge", "--mode", "turbo"],
+        ],
+    )
     def test_rejects_invalid_input_before_request(self, runner, mock_cli_client, args):
         result = runner.invoke(main, ["images", "search", *args])
 

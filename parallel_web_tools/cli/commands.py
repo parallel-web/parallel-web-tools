@@ -1350,6 +1350,9 @@ def images():
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
 def images_search(query: tuple[str, ...], objective: str | None, mode: str | None, output_json: bool):
     """Search the web for images."""
+    if not any(value.strip() for value in query):
+        raise click.UsageError("Provide at least one non-empty --query option.")
+
     body: dict[str, Any] = {"search_queries": list(query)}
     if objective is not None:
         body["objective"] = objective
