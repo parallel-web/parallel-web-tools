@@ -114,13 +114,29 @@ _BANNER_LINES = [
 ]
 
 
+def _console_can_encode(text: str) -> bool:
+    """Return True if the console's output encoding can represent ``text``.
+
+    Legacy Windows consoles default to a code page such as cp1252, which has no
+    block characters, so printing the logo there raises UnicodeEncodeError.
+    """
+    try:
+        text.encode(console.encoding or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
 def _print_banner():
     """Print the Parallel CLI banner with logo."""
     if not console.is_terminal:
         return
     banner = "\n".join(line.format(version=__version__) for line in _BANNER_LINES)
-    console.print(banner, highlight=False)
-    console.print()
+    # Skip the block-character logo on consoles that can't encode it (issue #154);
+    # the name, version and link below are plain text and still print.
+    if _console_can_encode(Text.from_markup(banner).plain):
+        console.print(banner, highlight=False)
+        console.print()
     console.print(
         f"  [bold #fb631b]parallel-cli[/bold #fb631b] v{__version__}  [dim]AI-powered web intelligence for your agent[/dim]",
         highlight=False,
@@ -129,8 +145,31 @@ def _print_banner():
     console.print()
 
 
+def _make_output_streams_safe() -> None:
+    """Never crash on a character the console can't encode (issue #154).
+
+    Help text and messages use characters such as "→", "—" and "⚠". A console
+    on a legacy code page (the cp1252 default on many Windows machines) can't
+    encode them, and Python raises UnicodeEncodeError. On non-UTF-8 streams,
+    print a replacement character instead. UTF-8 streams are left untouched.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        reconfigure = getattr(stream, "reconfigure", None)
+        if encoding == "utf8" or reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 class ParallelCLI(click.Group):
     """Custom Click group that shows the Parallel banner on help."""
+
+    def main(self, *args, **kwargs):
+        _make_output_streams_safe()
+        return super().main(*args, **kwargs)
 
     def format_help(self, ctx, formatter):
         _print_banner()
