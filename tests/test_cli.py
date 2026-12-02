@@ -4,8 +4,10 @@ import json
 import os
 from unittest import mock
 
+import httpx
 import pytest
 from click.testing import CliRunner
+from parallel import Parallel
 from parallel.types.decision_response import DecisionResponse
 
 from parallel_web_tools.cli.commands import (
@@ -1358,6 +1360,87 @@ class TestSearchCommandMocked:
 
         assert result.exit_code == EXIT_API_ERROR
         assert "API unavailable" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "target", "endpoint", "cutoff"),
+    [
+        ("search", "Artemis II launch date", "search", "2026-03-31"),
+        ("extract", "https://example.com", "extract", "2026-03-31T12:45:00-04:00"),
+        ("fetch", "https://example.com", "extract", "2026-03-31T12:45:00Z"),
+    ],
+)
+class TestWebFetchPolicies:
+    @pytest.fixture
+    def handle_request(self, monkeypatch):
+        handler = mock.Mock()
+
+        def send(request, **kwargs):
+            response = handler(request)
+            response.request = request
+            return response
+
+        http_client = httpx.Client()
+        monkeypatch.setattr(http_client, "send", send)
+        with Parallel(
+            api_key="test-key",
+            base_url="https://api.example.com",
+            http_client=http_client,
+        ) as client:
+            monkeypatch.setattr("parallel_web_tools.core.auth.get_client", mock.Mock(return_value=client))
+            yield handler
+
+    @pytest.mark.parametrize("lookback", [True, False], ids=["lookback", "regular"])
+    def test_fetch_policy_request(self, runner, handle_request, command, target, endpoint, cutoff, lookback):
+        id_field = f"{endpoint}_id"
+        response = {id_field: "test_id", "results": []}
+        if endpoint == "extract":
+            response["errors"] = []
+        handle_request.return_value = httpx.Response(200, json=response)
+        args = [command, target, "--json"]
+        if endpoint == "search":
+            args.extend(["--after-date", "2026-03-01"])
+        if lookback:
+            args.extend(["--as-of", cutoff])
+            fetch_policy = {"as_of": cutoff}
+        else:
+            args.extend(["--max-age-seconds", "900", "--timeout-seconds", "5.5", "--disable-cache-fallback"])
+            fetch_policy = {"max_age_seconds": 900, "timeout_seconds": 5.5, "disable_cache_fallback": True}
+
+        result = runner.invoke(main, args)
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            **response,
+            "status": "ok",
+            "session_id": None,
+            "usage": [],
+            "warnings": [],
+        }
+        handle_request.assert_called_once()
+        request = handle_request.call_args.args[0]
+        assert request.method == "POST"
+        assert request.url.path == f"/v1/{endpoint}"
+        body = json.loads(request.content)
+        assert "fetch_policy" not in body
+        assert body["advanced_settings"]["fetch_policy"] == fetch_policy
+        if endpoint == "search":
+            assert body["advanced_settings"]["source_policy"] == {"after_date": "2026-03-01"}
+
+    def test_rejected_lookback_does_not_fall_back_to_live(
+        self, runner, handle_request, command, target, endpoint, cutoff
+    ):
+        error = {"message": "Lookback access required"}
+        handle_request.return_value = httpx.Response(403, json={"error": error})
+
+        result = runner.invoke(main, [command, target, "--as-of", cutoff, "--json"])
+
+        assert result.exit_code == EXIT_API_ERROR
+        assert json.loads(result.stdout) == {"error": {**error, "type": "PermissionDeniedError"}}
+        handle_request.assert_called_once()
+        request = handle_request.call_args.args[0]
+        assert request.url.path == f"/v1/{endpoint}"
+        assert json.loads(request.content)["advanced_settings"]["fetch_policy"] == {"as_of": cutoff}
 
 
 class TestBuildSearchV1Kwargs:
