@@ -388,7 +388,7 @@ def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
 
 
 @pytest.mark.parametrize("command_length", [4032, 4034])
-def test_macos_claude_updates_latest_credentials_only_via_stdin(setup, monkeypatch, command_length):
+def test_macos_claude_updates_latest_credentials_on_either_side_of_stdin_limit(setup, monkeypatch, command_length):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
@@ -428,22 +428,33 @@ def test_macos_claude_updates_latest_credentials_only_via_stdin(setup, monkeypat
     for read in reads:
         assert read.args == (["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", service],)
         assert read.kwargs["input"] is None
-    if command_length > 4032:
-        assert run.call_count == 2
-        assert "Sign in with: claude mcp login parallel" in result.output
-        setup.revoke.assert_called_once_with("fixture-control", setup.created["fixture-claude-1"])
-        return
-
     assert run.call_count == 3
     assert "claude mcp login parallel" not in result.output
     setup.revoke.assert_not_called()
     write = run.call_args_list[2]
-    assert write.args == (["/usr/bin/security", "-i"],)
-    command = write.kwargs["input"]
-    assert command.startswith(prefix)
-    assert command.endswith('"\n')
+    if command_length <= 4032:
+        assert write.args == (["/usr/bin/security", "-i"],)
+        command = write.kwargs["input"]
+        assert command.startswith(prefix)
+        assert command.endswith('"\n')
+        value = command[len(prefix) : -2]
+    else:
+        argv = write.args[0]
+        assert argv[:-1] == [
+            "/usr/bin/security",
+            "add-generic-password",
+            "-U",
+            "-a",
+            "fixture-user",
+            "-s",
+            service,
+            "-X",
+        ]
+        assert write.kwargs["input"] is None
+        value = argv[-1]
+        command = f'{prefix}{value}"\n'
     assert len(command) == command_length
-    decoded = bytes.fromhex(command[len(prefix) : -2]).decode("ascii")
+    decoded = bytes.fromhex(value).decode("ascii")
     assert json.loads(decoded) == expected
 
 
@@ -492,7 +503,7 @@ def test_macos_claude_revokes_unstored_oauth_without_printing_it(setup, monkeypa
     assert result.exit_code == 0, result.output
     assert "Sign in with: claude mcp login parallel" in result.output
     assert "fixture-access-token" not in result.output
-    assert security.call_count == (2 if oversized else 3)
+    assert security.call_count == 3
     _assert_provisioned_for(setup, "claude")
     setup.revoke.assert_called_once_with("fixture-control", setup.created["fixture-claude-1"])
 

@@ -224,10 +224,10 @@ class ClaudeKeychainItem:
     def write(self, data: dict[str, Any]) -> None:
         value = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii").hex()
         command = f'add-generic-password -U -a "{self.account}" -s "{self.service}" -X "{value}"\n'
-        # Keep the shared credential document out of process arguments.
-        if len(command) > 4032:
-            raise ValueError("Claude credential update exceeds the security stdin limit")
-        self._security(["-i"], command=command)
+        if len(command.encode("utf-8")) <= 4032:
+            self._security(["-i"], command=command)
+        else:
+            self._security(["add-generic-password", "-U", "-a", self.account, "-s", self.service, "-X", value])
 
     @staticmethod
     def _security(args: list[str], *, command: str | None = None) -> str:
