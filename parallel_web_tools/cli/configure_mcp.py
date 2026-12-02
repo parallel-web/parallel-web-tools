@@ -4,15 +4,16 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Callable, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -25,13 +26,20 @@ import json5
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
-from parallel_web_tools.core.auth import ReauthenticationRequired, get_control_api_access_token
-from parallel_web_tools.core.service import ServiceApiError, create_cli_mcp_key, delete_cli_mcp_key
+from parallel_web_tools.core.auth import (
+    ReauthenticationRequired,
+    TokenResponse,
+    get_control_api_access_token,
+    refresh_access_token,
+    register_client,
+)
+from parallel_web_tools.core.endpoints import get_api_url, get_platform_url
+from parallel_web_tools.core.service import ServiceApiError, delete_oauth_credential, provision_cli_oauth_credential
+from parallel_web_tools.core.service_types import CreateOAuthCredentialResponse
 
 AGENTS = ("codex", "claude", "antigravity", "pi", "opencode")
 DESKTOP_TARGETS = ("claude-desktop", "codex-desktop", "antigravity-desktop")
 SHARED_CONFIG = {"codex-desktop": "codex", "antigravity-desktop": "antigravity"}
-MAX_KEY_NAME_LENGTH = 64
 MCP_URL = "https://mcp.parallel.ai/mcp"
 LOGIN_URL = f"{MCP_URL}?login"
 SIGN_IN = {
@@ -240,6 +248,77 @@ class ClaudeKeychainItem:
 
 
 @dataclass(frozen=True)
+class AgentOAuth:
+    client_id: str
+    token_endpoint: str
+    tokens: TokenResponse = field(repr=False)
+    expires_at: int
+    scope: str
+
+    def entry(self, agent: str) -> dict[str, Any]:
+        issuer = self.token_endpoint.removesuffix("/token")
+        access_token, refresh_token = self.tokens.access_token, self.tokens.refresh_token
+        if agent == "codex":
+            return {
+                "server_name": "parallel",
+                "server_url": LOGIN_URL,
+                "issuer": issuer,
+                "client_id": self.client_id,
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_at": self.expires_at * 1000,
+                "scopes": self.scope.split(),
+            }
+        if agent == "claude":
+            return {
+                "serverName": "parallel",
+                "serverUrl": LOGIN_URL,
+                "clientId": self.client_id,
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": self.expires_at * 1000,
+                "scope": self.scope,
+                "issuer": issuer,
+                "discoveryState": {"authorizationServerUrl": issuer, "oauthMetadataFound": True},
+            }
+        if agent == "opencode":
+            return {
+                "serverUrl": LOGIN_URL,
+                "clientInfo": {"clientId": self.client_id},
+                "tokens": {
+                    "accessToken": access_token,
+                    "refreshToken": refresh_token,
+                    "expiresAt": self.expires_at,
+                    "scope": self.scope,
+                },
+            }
+        if agent == "antigravity":
+            return {
+                "client_id": self.client_id,
+                "token_url": self.token_endpoint,
+                "auth_style": 1,
+                "token": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "token_type": self.tokens.token_type,
+                    "expiry": datetime.fromtimestamp(self.expires_at, timezone.utc).isoformat().replace("+00:00", "Z"),
+                },
+            }
+        return {
+            "clientInformation": {"client_id": self.client_id, "token_endpoint_auth_method": "none"},
+            "tokens": {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": self.tokens.token_type,
+                "expires_in": self.tokens.expires_in,
+                "scope": self.scope,
+            },
+            "tokensExpireAt": self.expires_at * 1000,
+            "discovery": {"authorizationServerUrl": issuer},
+        }
+
+
+@dataclass(frozen=True)
 class CredentialStore:
     agent: str
     path: Path
@@ -302,34 +381,20 @@ class CredentialStore:
             raise ValueError("Unexpected credential at the Parallel credential key")
         return matches
 
-    def write(self, key: str, force: bool) -> None:
+    def write(self, oauth: AgentOAuth, force: bool) -> None:
         data, entries = self.read()
         matching = self.matching_keys(entries, include_legacy=not force)
         if matching and not force:
             raise ValueError("Parallel credentials already exist")
-        if self.agent == "codex":
-            entry: dict[str, Any] = {
-                "server_name": "parallel",
-                "server_url": LOGIN_URL,
-                "client_id": "parallel-cli",
-                "access_token": key,
-            }
-        elif self.agent == "claude":
-            entry = {"serverName": "parallel", "serverUrl": LOGIN_URL, "accessToken": key}
-        elif self.agent == "opencode":
-            entry = {"serverUrl": LOGIN_URL, "tokens": {"accessToken": key}}
-        else:
-            token_field = "token" if self.agent == "antigravity" else "tokens"
-            entry = {token_field: {"access_token": key, "token_type": "Bearer"}}
         for entry_key in matching:
             del entries[entry_key]
-        entries[self.entry_key] = entry
+        entries[self.entry_key] = oauth.entry(self.agent)
         if self.keychain:
             self.keychain.write(data)
         else:
             _write_private(self.path, json.dumps(data, indent=2) + "\n")
 
-    def prepare_write(self, force: bool) -> Callable[[str], None] | None:
+    def prepare_write(self, force: bool) -> Callable[[AgentOAuth], None] | None:
         _, entries = self.read()
         matching = self.matching_keys(entries, include_legacy=not force)
         if not self.keychain and not self.writable():
@@ -685,7 +750,6 @@ def _desktop_sign_in(targets: list[str]) -> None:
 def _seed_credentials(
     configs: list[AgentConfig], token: str, force: bool, pi_version: tuple[int, int, int] | None
 ) -> None:
-    writers: list[tuple[str, Callable[[str], None]]] = []
     for config in configs:
         try:
             store = _credential_store(config, pi_version)
@@ -699,42 +763,40 @@ def _seed_credentials(
         if write is None:
             click.echo(f"{config.name}: kept existing Parallel MCP sign-in (use --force to replace it).")
             continue
-        writers.append((config.name, write))
-    if not writers:
-        return
-    agents = " ".join(name for name, _ in writers)
-    suffix = secrets.token_hex(8)
-    key_name = f"parallel-cli MCP - {agents} - {suffix}"
-    if len(key_name) > MAX_KEY_NAME_LENGTH:
-        key_name = f"parallel-cli MCP - multiple agents - {suffix}"
-    try:
-        key = create_cli_mcp_key(token, key_name)
-    except Exception as exc:
-        reason = f" ({exc.safe_reason})" if isinstance(exc, ServiceApiError) and exc.safe_reason else ""
-        click.echo(
-            f"Warning: Could not create a Parallel API key{reason}. "
-            "Sign in to Parallel from each agent to use the MCP.",
-            err=True,
-        )
-        for name, _ in writers:
-            _sign_in(name)
-        return
+        _set_up_agent_oauth(config.name, token, write)
+
+
+def _set_up_agent_oauth(name: str, token: str, write: Callable[[AgentOAuth], None]) -> None:
+    created: CreateOAuthCredentialResponse | None = None
     stored = False
     try:
-        for name, write in writers:
-            try:
-                write(key.secret)
-            except (OSError, ValueError):
-                _sign_in(name, automatic_setup_failed=True)
-            else:
-                stored = True
+        client_id = register_client(f"parallel-cli MCP - {name}")
+        audience = get_api_url()
+        created = provision_cli_oauth_credential(token, client_id, audience)
+        endpoint = f"{get_platform_url()}/getServiceKeys/token"
+        if (created.client_id, created.audience, created.token_endpoint) != (client_id, audience, endpoint):
+            raise ValueError("Unexpected OAuth credential binding")
+        issued_at = int(time.time())
+        tokens = refresh_access_token(created.refresh_token, client_id, endpoint)
+        if not tokens.access_token or not tokens.refresh_token or tokens.expires_in <= 0:
+            raise ValueError("Incomplete OAuth token response")
+        write(
+            AgentOAuth(
+                client_id, endpoint, tokens, issued_at + tokens.expires_in, tokens.scope or " ".join(created.scopes)
+            )
+        )
+        stored = True
+    except Exception as exc:
+        if isinstance(exc, ServiceApiError) and exc.safe_reason:
+            click.echo(f"{name}: Could not create a Parallel OAuth credential ({exc.safe_reason}).", err=True)
+        _sign_in(name, automatic_setup_failed=True)
     finally:
-        if not stored:
+        if created is not None and not stored:
             try:
-                delete_cli_mcp_key(token, key)
+                delete_oauth_credential(token, created)
             except Exception:
                 click.echo(
-                    f'Warning: Could not delete unused Parallel API key "{key_name}". Revoke it in Parallel Platform.',
+                    f"{name}: Could not revoke the unused Parallel OAuth credential. Revoke it in Parallel Platform.",
                     err=True,
                 )
 

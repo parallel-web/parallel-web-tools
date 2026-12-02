@@ -11,12 +11,10 @@ import pytest
 
 from parallel_web_tools.core import service
 from parallel_web_tools.core.service import (
-    MintedMcpKey,
     ServiceApiError,
     add_balance,
-    create_cli_mcp_key,
     create_oauth_credential,
-    delete_cli_mcp_key,
+    delete_oauth_credential,
     get_balance,
     list_apps,
     provision_cli_oauth_credential,
@@ -73,37 +71,15 @@ def _app_item(app_name: str, app_id: str = "app_x", org_id: str = "org_x") -> di
     return {"app_name": app_name, "org_name": None, "app_id": app_id, "org_id": org_id}
 
 
-def test_create_cli_mcp_key_uses_cli_app_and_control_bearer():
+def test_delete_oauth_credential_targets_the_credential_by_id():
     capture = {}
-    apps = {"apps": [_app_item("other"), _app_item(service.PARALLEL_CLI_APP_NAME, "app_cli")]}
-    key = {
-        "app_id": "app_cli",
-        "app_name": service.PARALLEL_CLI_APP_NAME,
-        "api_key_id": "key_1",
-        "api_key_name": "parallel-cli MCP - codex",
-        "created_by_user_id": "user_1",
-        "created_by_user_email": "user@example.com",
-        "display_value": "pk_…",
-        "created_at": 1,
-        "raw_api_key": "fixture-minted-key",
-    }
-    with _patch_urlopen([apps, key], capture):
-        minted = create_cli_mcp_key("control-token", "parallel-cli MCP - codex")
-    assert minted == MintedMcpKey("app_cli", "key_1", "fixture-minted-key")
-    assert "fixture-minted-key" not in repr(minted)
-    assert capture["method"] == "POST"
-    assert capture["url"].endswith("/service/v1/apps/app_cli/keys")
-    assert capture["headers"]["Authorization"] == "Bearer control-token"
-    assert json.loads(capture["body"]) == {"api_key_name": "parallel-cli MCP - codex"}
-
-
-def test_delete_cli_mcp_key_targets_the_minted_key_by_id():
-    capture = {}
-    key = MintedMcpKey("app_cli", "key_1", "fixture-minted-key")
+    credential = service.CreateOAuthCredentialResponse.model_validate(
+        {**_oauth_credential_response(), "app_id": "app/cli", "credential_id": "credential/id"}
+    )
     with _patch_urlopen(b"", capture):
-        delete_cli_mcp_key("control-token", key)
+        delete_oauth_credential("control-token", credential)
     assert capture["method"] == "DELETE"
-    assert capture["url"].endswith("/service/v1/apps/app_cli/keys/key_1")
+    assert capture["url"].endswith("/service/v1/apps/app%2Fcli/oauth-credentials/credential%2Fid")
     assert capture["headers"]["Authorization"] == "Bearer control-token"
     assert capture["body"] == ""
 
@@ -111,33 +87,30 @@ def test_delete_cli_mcp_key_targets_the_minted_key_by_id():
 @pytest.mark.parametrize(
     ("status", "payload", "reason"),
     [
+        (401, {"detail": "Access token expired"}, "create OAuth credential: HTTP 401: Access token expired"),
         (
-            409,
-            {
-                "detail": 'An active API key named "parallel-cli MCP - claude" already exists in this app. '
-                "Please choose a different name."
-            },
-            "create key: HTTP 409: An active API key with this name already exists in this app.",
+            422,
+            {"detail": [{"msg": "Invalid client", "input": "fixture-sensitive-value"}]},
+            "create OAuth credential: HTTP 422",
         ),
-        (401, {"detail": "Access token expired"}, "create key: HTTP 401: Access token expired"),
-        (422, {"detail": [{"msg": "Invalid name", "input": "fixture-sensitive-value"}]}, "create key: HTTP 422"),
-        (502, {"detail": "Bad gateway: fixture-sensitive-value"}, "create key: HTTP 502"),
+        (502, {"detail": "Bad gateway: fixture-sensitive-value"}, "create OAuth credential: HTTP 502"),
     ],
 )
-def test_create_cli_mcp_key_exposes_only_known_safe_service_messages(status, payload, reason):
+def test_provision_cli_oauth_exposes_only_known_safe_service_messages(status, payload, reason):
     apps = {"apps": [_app_item(service.PARALLEL_CLI_APP_NAME, "app_cli")]}
     with _patch_urlopen([apps, _http_error(status, payload)]), pytest.raises(ServiceApiError) as error:
-        create_cli_mcp_key("control-token", "parallel-cli MCP - claude")
+        provision_cli_oauth_credential("control-token", "fixture-client", "https://api.parallel.ai")
 
     assert error.value.safe_reason == reason
+    assert "fixture-sensitive-value" not in str(error.value)
 
 
-def test_create_cli_mcp_key_identifies_app_list_failure():
+def test_provision_cli_oauth_identifies_app_list_failure():
     with (
         _patch_urlopen(_http_error(401, {"detail": "Invalid access token"})),
         pytest.raises(ServiceApiError) as error,
     ):
-        create_cli_mcp_key("control-token", "parallel-cli MCP - claude")
+        provision_cli_oauth_credential("control-token", "fixture-client", "https://api.parallel.ai")
 
     assert error.value.safe_reason == "list apps: HTTP 401: Invalid access token"
 
@@ -257,7 +230,7 @@ class TestCreateOAuthCredential:
 
     def test_raises_on_malformed_response(self):
         with _patch_urlopen({"credential_id": "c1"}):
-            with pytest.raises(ServiceApiError, match="Unexpected create_oauth_credential response"):
+            with pytest.raises(ServiceApiError, match="Unexpected create OAuth credential response"):
                 create_oauth_credential("at_xyz", "app_1", "cid_test", "https://api.parallel.ai", ["*"])
 
     def test_raises_on_http_error(self):

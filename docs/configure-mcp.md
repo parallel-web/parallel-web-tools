@@ -30,9 +30,9 @@ Claude's local `claude_desktop_config.json` is under `~/Library/Application Supp
 
 ## CLI agents
 
-With an active `parallel-cli login`, the command adds the sign-in URL (`https://mcp.parallel.ai/mcp?login`) without an authentication header. Where automatic sign-in is supported, the CLI creates one user-owned API key on the `parallel-cli Users` app and saves it separately from the MCP config. For file-based setups, those files are private (`0600`) but not encrypted. You can revoke the key in [Parallel Platform](https://platform.parallel.ai/settings?tab=api-keys). Using `--force` replaces the Parallel MCP entry and any matching automatic sign-in details; it does not revoke the prior key.
+With an active `parallel-cli login`, the command adds the sign-in URL (`https://mcp.parallel.ai/mcp?login`) without an authentication header. For each supported agent, the CLI registers a separate OAuth client and provisions a user-owned OAuth credential for the Parallel API (`https://api.parallel.ai`). It saves sign-in details separately from the MCP config so the agent can refresh its access without signing in again. File-based sign-in details are private (`0600`) but not encrypted. The command does not create static API keys.
 
-Each setup run gives its new key a unique name. If no agent saves the new key, the CLI tries to delete it and warns you if you need to revoke it manually.
+If an agent cannot save a new OAuth credential, the CLI tries to revoke it and prints the agent's sign-in instructions. Using `--force` replaces matching Parallel sign-in details without revoking the previous credential. You can revoke old API keys and OAuth credentials in Parallel Platform.
 
 When you need to sign in yourself, the command prints the next step. On macOS, the command can set up Claude Code automatically if its existing sign-in data can be updated safely. Otherwise, run `claude mcp login parallel`. For Codex, run `codex mcp login parallel` when prompted. The command can set up Codex sign-in automatically if Codex is already configured to save sign-in details to a file.
 

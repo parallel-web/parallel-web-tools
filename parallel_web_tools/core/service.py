@@ -3,9 +3,8 @@
 Wraps the subset of ``/service/v1/*`` endpoints the CLI consumes:
 
 - ``GET  /service/v1/apps``                            — list apps for the caller's org
-- ``POST /service/v1/apps/{app_id}/keys``               — create a user-owned API key
-- ``DELETE /service/v1/apps/{app_id}/keys/{api_key_id}`` — delete an API key
 - ``POST /service/v1/apps/{app_id}/oauth-credentials`` — create a product API OAuth credential
+- ``DELETE /service/v1/apps/{app_id}/oauth-credentials/{credential_id}`` — revoke an OAuth credential
 - ``GET  /service/v1/balance``                         — read the org's prepaid balance
 - ``POST /service/v1/balance/add``                     — charge Stripe and top up balance
 
@@ -20,7 +19,6 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
@@ -30,8 +28,6 @@ from parallel_web_tools.core.service_types import (
     AddBalanceRequest,
     AppItem,
     BalanceResponse,
-    CreateApiKeyRequestModel,
-    CreateKeyResponse,
     CreateOAuthCredentialRequest,
     CreateOAuthCredentialResponse,
     GetAppsForOrgResponseModel,
@@ -46,29 +42,14 @@ class ServiceApiError(Exception):
         self.safe_reason = safe_reason
 
 
-@dataclass(frozen=True)
-class MintedMcpKey:
-    app_id: str
-    api_key_id: str
-    secret: str = field(repr=False)
-
-
-def _safe_http_reason(status: int, body_text: str, key_name: str | None) -> str:
+def _safe_http_reason(status: int, body_text: str) -> str:
     try:
         payload = json.loads(body_text)
     except (ValueError, RecursionError):
         payload = None
     detail = payload.get("detail") if isinstance(payload, dict) else None
     reason = f"HTTP {status}"
-    if (
-        key_name
-        and status == 409
-        and detail
-        == (f'An active API key named "{key_name}" already exists in this app. Please choose a different name.')
-    ):
-        return f"{reason}: An active API key with this name already exists in this app."
     if isinstance(detail, str) and detail in {
-        "An active API key with this name already exists in this app.",
         "Access token expired",
         "Invalid access token",
         "Invalid access token claims",
@@ -104,12 +85,15 @@ def _request(
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         body_text = e.read().decode(errors="replace")
-        key_name = body.get("api_key_name") if body else None
-        reason = _safe_http_reason(e.code, body_text, key_name if isinstance(key_name, str) else None)
+        reason = _safe_http_reason(e.code, body_text)
         if method == "GET" and path == "/service/v1/apps":
             reason = f"list apps: {reason}"
-        elif method == "POST" and path.startswith("/service/v1/apps/") and path.endswith("/keys"):
-            reason = f"create key: {reason}"
+        elif method == "POST" and path.endswith("/oauth-credentials"):
+            reason = f"create OAuth credential: {reason}"
+            raise ServiceApiError(reason, safe_reason=reason) from None
+        elif method == "DELETE" and "/oauth-credentials/" in path:
+            reason = f"delete OAuth credential: {reason}"
+            raise ServiceApiError(reason, safe_reason=reason) from None
         raise ServiceApiError(f"{method} {path} failed: {e.code} - {body_text}", safe_reason=reason) from e
 
 
@@ -141,33 +125,18 @@ def create_oauth_credential(
     data = _request("POST", f"/service/v1/apps/{app_id}/oauth-credentials", access_token, body=body)
     try:
         return CreateOAuthCredentialResponse.model_validate(data)
-    except ValidationError as e:
-        raise ServiceApiError(f"Unexpected create_oauth_credential response: {e}") from e
-
-
-def create_cli_mcp_key(access_token: str, name: str) -> MintedMcpKey:
-    """Create a user-owned API key on the CLI app."""
-    app_id = _cli_app_id(access_token)
-    body = CreateApiKeyRequestModel(api_key_name=name).model_dump()
-    data = _request("POST", f"/service/v1/apps/{app_id}/keys", access_token, body=body)
-    try:
-        key = CreateKeyResponse.model_validate(data)
     except ValidationError:
         raise ServiceApiError(
-            "Unexpected create API key response", safe_reason="Account Service returned an invalid key response"
+            "Unexpected create OAuth credential response",
+            safe_reason="Account Service returned an invalid OAuth credential response",
         ) from None
-    if not key.raw_api_key:
-        raise ServiceApiError(
-            "Create API key response did not contain a key", safe_reason="Account Service did not return a key"
-        )
-    return MintedMcpKey(app_id=app_id, api_key_id=key.api_key_id, secret=key.raw_api_key)
 
 
-def delete_cli_mcp_key(access_token: str, key: MintedMcpKey) -> None:
-    """Delete a previously minted MCP key by ID, without sending its secret."""
-    app_id = urllib.parse.quote(key.app_id, safe="")
-    api_key_id = urllib.parse.quote(key.api_key_id, safe="")
-    _request("DELETE", f"/service/v1/apps/{app_id}/keys/{api_key_id}", access_token)
+def delete_oauth_credential(access_token: str, credential: CreateOAuthCredentialResponse) -> None:
+    """Revoke the credential by ID, including after refresh-token rotation."""
+    app_id = urllib.parse.quote(credential.app_id, safe="")
+    credential_id = urllib.parse.quote(credential.credential_id, safe="")
+    _request("DELETE", f"/service/v1/apps/{app_id}/oauth-credentials/{credential_id}", access_token)
 
 
 def get_balance(access_token: str) -> BalanceResponse:
