@@ -186,6 +186,7 @@ def test_oauth_native_store(setup, monkeypatch, agent, path, store, entry_key, e
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(mcp, "_agent_version", lambda _: (1, 0, 0))
     credentials_path = setup.home / store
     credentials_path.parent.mkdir(parents=True)
     credentials_path.write_text(json.dumps({"other": entry}))
@@ -491,6 +492,7 @@ def test_mcp_retry_uses_a_new_valid_name_even_when_cleanup_fails(setup, monkeypa
     (codex_dir / "config.toml").write_text('mcp_oauth_credentials_store = "file"\n')
     monkeypatch.setattr(mcp.sys, "platform", "linux")
     monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(mcp, "_agent_version", lambda _: (1, 0, 0))
     write = Mock(side_effect=PermissionError)
     monkeypatch.setattr(mcp.CredentialStore, "write", write)
     args = ["configure-mcp", *mcp.AGENTS, "--force"]
@@ -515,6 +517,7 @@ def test_mcp_retry_uses_a_new_valid_name_even_when_cleanup_fails(setup, monkeypa
 def test_partial_store_failure_keeps_shared_key(setup, monkeypatch):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp, "_agent_version", lambda _: (1, 0, 0))
     write = mcp.CredentialStore.write
 
     def write_except_pi(store, key, force):
@@ -672,6 +675,49 @@ def test_shared_desktop_and_cli_configs_written_once_preserving_cli_auth(setup, 
         assert all(call.args[1] == mcp.MCP_URL for call in write.call_args_list)
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_antigravity_cli_uses_current_config_with_an_existing_legacy_ide_file(setup, monkeypatch, installed):
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if installed and name == "agy" else None)
+    legacy = setup.home / ".gemini/antigravity/mcp_config.json"
+    current = setup.home / ".gemini/config/mcp_config.json"
+    legacy.parent.mkdir(parents=True)
+    original = '{"mcpServers":{"other":{"command":"example"}}}'
+    legacy.write_text(original)
+
+    result = setup.run(main, ["configure-mcp", "antigravity"])
+
+    assert result.exit_code == 0, result.output
+    entry = {"serverUrl": mcp.MCP_URL}
+    if installed:
+        assert json.loads(current.read_text()) == {"mcpServers": {"parallel": entry}}
+        assert legacy.read_text() == original
+    else:
+        assert not current.exists()
+        assert json.loads(legacy.read_text()) == {"mcpServers": {"other": {"command": "example"}, "parallel": entry}}
+
+
+def test_antigravity_accepts_current_cli_jsonc_config(setup):
+    config = setup.home / ".gemini/config/mcp_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '// Antigravity config\n{"mcpServers": {"other": {"command": "example",}, '
+        '"parallel": {"serverUrl": "https://other.invalid/mcp"},},}\n'
+    )
+    before = config.read_bytes()
+    args = ["configure-mcp", "antigravity"]
+
+    skipped = setup.run(main, args)
+    assert skipped.exit_code == 0, skipped.output
+    assert "already configured" in skipped.output
+    assert config.read_bytes() == before
+
+    replaced = setup.run(main, [*args, "--force"])
+    assert replaced.exit_code == 0, replaced.output
+    assert json.loads(config.read_text()) == {
+        "mcpServers": {"other": {"command": "example"}, "parallel": {"serverUrl": mcp.MCP_URL}}
+    }
+
+
 def test_no_targets_does_not_check_auth(setup, monkeypatch):
     monkeypatch.setattr(mcp, "_installed", lambda *args: False)
     result = setup.run(main, ["configure-mcp", "--all"])
@@ -826,9 +872,11 @@ def test_opencode_preserves_credentials_for_another_server_url(setup, options):
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_pi_legacy_url_credentials_are_preserved(setup, force):
+@pytest.mark.parametrize("version", [(0, 99, 2), (1, 0, 0)])
+def test_pi_legacy_url_credentials_are_preserved(setup, monkeypatch, force, version):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp, "_agent_version", lambda _: version)
     store = setup.home / ".pi/agent/mcp-auth.json"
     store.parent.mkdir(parents=True)
     existing = {"tokens": {"access_token": "legacy-key", "token_type": "Bearer"}}
@@ -841,9 +889,53 @@ def test_pi_legacy_url_credentials_are_preserved(setup, force):
     if force:
         _assert_minted_for(setup, "pi")
         entries = json.loads(store.read_text())
-        assert entries[mcp.LOGIN_URL] == existing
-        assert entries[f"mcp__parallel|{mcp.LOGIN_URL}"]["tokens"]["access_token"] == "fixture-mcp-key"
+        new = {"tokens": {"access_token": "fixture-mcp-key", "token_type": "Bearer"}}
+        if version < (1, 0, 0):
+            assert entries == {mcp.LOGIN_URL: new}
+        else:
+            assert entries == {mcp.LOGIN_URL: existing, f"mcp__parallel|{mcp.LOGIN_URL}": new}
     else:
         setup.mint.assert_not_called()
         assert store.read_bytes() == before
         assert "kept existing Parallel MCP sign-in" in result.output
+
+
+@pytest.mark.parametrize("version", [(0, 99, 0), (0, 99, 2), (1, 0, 0)])
+def test_pi_uses_the_detected_versions_native_key(setup, monkeypatch, version):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/pi" if name == "pi" else None)
+    version_check = Mock(return_value=SimpleNamespace(stdout=".".join(map(str, version))))
+    monkeypatch.setattr(mcp.subprocess, "run", version_check)
+    store = setup.home / ".pi/agent/mcp-auth.json"
+    store.parent.mkdir(parents=True)
+    unrelated = {"tokens": {"access_token": "fixture-other-key", "token_type": "Bearer"}}
+    store.write_text(json.dumps({"https://other.invalid/mcp": unrelated}))
+
+    result = setup.run(main, ["configure-mcp", "pi"])
+
+    assert result.exit_code == 0, result.output
+    _assert_minted_for(setup, "pi")
+    version_check.assert_called_once()
+    native_key = mcp.LOGIN_URL if version < (1, 0, 0) else f"mcp__parallel|{mcp.LOGIN_URL}"
+    assert json.loads(store.read_text()) == {
+        "https://other.invalid/mcp": unrelated,
+        native_key: {"tokens": {"access_token": "fixture-mcp-key", "token_type": "Bearer"}},
+    }
+
+
+def test_pi_unknown_version_leaves_credentials_to_native_sign_in(setup):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    store = setup.home / ".pi/agent/mcp-auth.json"
+    store.parent.mkdir(parents=True)
+    content = '{"https://other.invalid/mcp":{"tokens":{"access_token":"fixture-other-key"}}}'
+    store.write_text(content)
+
+    result = setup.run(main, ["configure-mcp", "pi", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "pi mcp login parallel" in result.output
+    assert json.loads(store.with_name("mcp.json").read_text())["mcpServers"]["parallel"] == {"url": mcp.LOGIN_URL}
+    assert store.read_text() == content
+    setup.mint.assert_not_called()

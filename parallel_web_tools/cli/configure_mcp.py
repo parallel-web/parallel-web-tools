@@ -37,7 +37,7 @@ LOGIN_URL = f"{MCP_URL}?login"
 SIGN_IN = {
     "codex": "Sign in with: codex mcp login parallel",
     "claude": "Sign in with: claude mcp login parallel",
-    "antigravity": "To sign in, open Antigravity's MCP manager and select Authenticate for parallel.",
+    "antigravity": "To sign in, open Antigravity's MCP manager (/mcp in agy) and select Authenticate for parallel.",
     "pi": "Sign in with: pi mcp login parallel",
     "opencode": "Sign in with: opencode mcp auth parallel",
 }
@@ -258,7 +258,7 @@ def _claude_keychain() -> ClaudeKeychainItem | None:
     return ClaudeKeychainItem(service, account)
 
 
-def _credential_store(config: AgentConfig) -> CredentialStore | None:
+def _credential_store(config: AgentConfig, pi_version: tuple[int, int, int] | None) -> CredentialStore | None:
     name = config.name
     home = Path.home()
     if name in ("codex", "claude"):
@@ -293,10 +293,14 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
         directory = home / ".gemini" / "antigravity-cli"
         return CredentialStore(name, directory / "mcp_oauth_tokens.json", LOGIN_URL, frozenset({"token"}))
     if name == "pi":
+        if pi_version is None:
+            return None
+        # Pi 0.99 shares OAuth credentials by URL. Pi 1.0 scopes them by server name and URL.
+        entry_key = LOGIN_URL if pi_version < (1, 0, 0) else f"mcp__parallel|{LOGIN_URL}"
         return CredentialStore(
             name,
             config.path.with_name("mcp-auth.json"),
-            f"mcp__parallel|{LOGIN_URL}",
+            entry_key,
             frozenset({"tokens", "clientInformation", "codeVerifier", "tokensExpireAt", "discovery", "oauthState"}),
         )
     data_home = _env_path("XDG_DATA_HOME", home / ".local" / "share")
@@ -332,7 +336,7 @@ def _paths(opencode: Path) -> dict[str, Path]:
     antigravity_desktop = home / ".gemini" / "config" / "mcp_config.json"
     antigravity = antigravity_desktop
     legacy_antigravity = home / ".gemini" / "antigravity" / "mcp_config.json"
-    if not antigravity.exists() and legacy_antigravity.exists():
+    if not antigravity.exists() and legacy_antigravity.exists() and not _antigravity_cli_installed():
         antigravity = legacy_antigravity
     return {
         "codex": codex,
@@ -486,7 +490,7 @@ def _load_config(name: str, path: Path) -> AgentConfig:
         data = tomlkit.parse(content)
     elif not content.strip():
         data = {}
-    elif name == "opencode":
+    elif name in ("opencode", "antigravity"):
         data = json5.loads(content, allow_duplicate_keys=False)
     else:
         data = json.loads(content)
@@ -561,11 +565,13 @@ def _desktop_sign_in(targets: list[str]) -> None:
             click.echo(f"{name}: If sign-in is needed, {DESKTOP_SIGN_IN[name]}.")
 
 
-def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> None:
+def _seed_credentials(
+    configs: list[AgentConfig], token: str, force: bool, pi_version: tuple[int, int, int] | None
+) -> None:
     writers: list[tuple[str, Callable[[str], None]]] = []
     for config in configs:
         try:
-            store = _credential_store(config)
+            store = _credential_store(config, pi_version)
             if store is None:
                 _sign_in(config.name)
                 continue
@@ -643,9 +649,10 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
 
     pending = []
     failed = False
+    pi_version = _agent_version("pi") if "pi" in names else None
     for (name, path), targets in groups.items():
         label = ", ".join(targets)
-        if name == "pi" and (version := _agent_version(name)) is not None and version < (0, 99, 0):
+        if name == "pi" and pi_version is not None and pi_version < (0, 99, 0):
             click.echo("pi: Update to Pi 0.99.0 or later to configure Parallel MCP.", err=True)
             failed |= not all_agents
             continue
@@ -701,6 +708,6 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
                                 f"To use app sign-in, run parallel-cli configure-mcp {name} --force."
                             )
         if token:
-            _seed_credentials(configured, token, force)
+            _seed_credentials(configured, token, force, pi_version)
     if failed:
         raise click.ClickException("Some agents could not be configured.")
