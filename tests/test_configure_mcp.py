@@ -27,6 +27,10 @@ def setup(tmp_path, monkeypatch):
         "APPDATA",
         "LOCALAPPDATA",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "USE_LOCAL_OAUTH",
+        "USE_STAGING_OAUTH",
         "PI_CODING_AGENT_DIR",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
@@ -207,7 +211,8 @@ def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatc
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
     load_framework = Mock(side_effect=AssertionError("unexpected Keychain framework access"))
-    run = Mock(side_effect=AssertionError("unexpected Keychain subprocess"))
+    monkeypatch.setenv("USER", "fixture-user")
+    run = Mock(return_value=SimpleNamespace(returncode=44, stdout=""))
     monkeypatch.setattr(ctypes, "CDLL", load_framework)
     monkeypatch.setattr(mcp.subprocess, "run", run)
     codex_config = setup.home / ".codex/config.toml"
@@ -227,7 +232,7 @@ def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatc
     assert "codex mcp login parallel" in result.output
     assert "claude mcp login parallel" in result.output
     assert "codex: Sign in with: codex mcp login parallel" in result.output.splitlines()
-    assert "claude: Sign in with: claude mcp login parallel" in result.output.splitlines()
+    assert "claude: Could not set up sign-in automatically. Sign in with: claude mcp login parallel" in result.output
     assert not re.search(
         r"keychain|keyring|credential store", result.output.replace(str(setup.home), "~"), re.IGNORECASE
     )
@@ -243,13 +248,20 @@ def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatc
     setup.mint.assert_not_called()
     setup.delete.assert_not_called()
     load_framework.assert_not_called()
-    run.assert_not_called()
+    run.assert_called_once_with(
+        ["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", "Claude Code-credentials"],
+        input=None,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+    )
 
 
 def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
     setup.control.side_effect = None
     setup.control.return_value = "fixture-control"
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    monkeypatch.setattr(mcp.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=44, stdout="")))
     config = setup.home / ".codex/config.toml"
     config.parent.mkdir()
     config.write_text('mcp_oauth_credentials_store = "file"\n')
@@ -264,6 +276,102 @@ def test_macos_still_seeds_codex_file_mode(setup, monkeypatch):
     assert stored["parallel|beb12ae80b79ec1d"]["access_token"] == "fixture-mcp-key"
     assert not (setup.home / ".claude/.credentials.json").exists()
     setup.delete.assert_not_called()
+
+
+def test_macos_claude_updates_only_parallel_with_one_read_and_one_stdin_write(setup, monkeypatch):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    monkeypatch.setenv("USER", "fixture-user")
+    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/tmp/cafe\u0301")
+    entry_key = "parallel|5b7bc15bc6d63a24"
+    original = {
+        "claudeAiOauth": {"accessToken": "fixture-claude-login"},
+        "mcpOAuth": {
+            "other": {"serverName": "café", "accessToken": "fixture-other-token"},
+            entry_key: {"serverName": "parallel", "accessToken": "fixture-old-key"},
+        },
+    }
+    run = Mock(
+        side_effect=[
+            SimpleNamespace(returncode=0, stdout=json.dumps(original).encode().hex() + "\n"),
+            SimpleNamespace(returncode=0, stdout=""),
+        ]
+    )
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+    result = setup.run(main, ["configure-mcp", "claude", "--force"])
+    assert result.exit_code == 0, result.output
+    assert "claude mcp login parallel" not in result.output
+    assert all(
+        secret not in result.output for secret in ("fixture-claude-login", "fixture-other-token", "fixture-mcp-key")
+    )
+    _assert_minted_for(setup, "claude")
+    setup.delete.assert_not_called()
+    assert run.call_count == 2
+    read, write = run.call_args_list
+    service = "Claude Code-credentials-0873cca0"
+    assert read.args == (["/usr/bin/security", "find-generic-password", "-a", "fixture-user", "-w", "-s", service],)
+    assert write.args == (["/usr/bin/security", "-i"],)
+    assert read.kwargs["input"] is None
+    prefix, hex_data = write.kwargs["input"].rsplit(' -X "', 1)
+    assert prefix == f'add-generic-password -U -a "fixture-user" -s "{service}"'
+    assert hex_data.endswith('"\n')
+    decoded = bytes.fromhex(hex_data[:-2]).decode("ascii")
+    expected = original.copy()
+    expected["mcpOAuth"] = {
+        **original["mcpOAuth"],
+        entry_key: {"serverName": "parallel", "serverUrl": mcp.LOGIN_URL, "accessToken": "fixture-mcp-key"},
+    }
+    assert json.loads(decoded) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not json fixture-other-token",
+        '{"claudeAiOauth":{},"keychainOverflow":{}}',
+        json.dumps({"claudeAiOauth": {"accessToken": "a" * 2048}}),
+    ],
+)
+def test_macos_claude_does_not_write_unrecognized_split_or_oversized_data(setup, monkeypatch, content):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=content))
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+    result = setup.run(main, ["configure-mcp", "claude"])
+
+    assert result.exit_code == 0, result.output
+    assert mcp.LOGIN_URL in (setup.home / ".claude.json").read_text()
+    assert "Sign in with: claude mcp login parallel" in result.output
+    assert "fixture-other-token" not in result.output
+    assert run.call_count == 1
+    setup.mint.assert_not_called()
+    setup.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("fails_on_write", [False, True])
+def test_macos_claude_revokes_unstored_key_without_exposing_it(setup, monkeypatch, fails_on_write):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    if not fails_on_write:
+        setup.mint.return_value = replace(setup.mint.return_value, secret="fixture-mcp-key" * 256)
+    security = Mock(
+        side_effect=[
+            SimpleNamespace(returncode=0, stdout='{"claudeAiOauth":{}}'),
+            SimpleNamespace(returncode=1, stdout="fixture-mcp-key"),
+        ]
+    )
+    monkeypatch.setattr(mcp.subprocess, "run", security)
+    result = setup.run(main, ["configure-mcp", "claude"])
+
+    assert result.exit_code == 0, result.output
+    assert "Sign in with: claude mcp login parallel" in result.output
+    assert "fixture-mcp-key" not in result.output
+    assert security.call_count == (2 if fails_on_write else 1)
+    _assert_minted_for(setup, "claude")
+    setup.delete.assert_called_once_with("fixture-control", setup.mint.return_value)
 
 
 @pytest.mark.parametrize(

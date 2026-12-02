@@ -10,10 +10,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import MutableMapping
+import unicodedata
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
+
+if sys.platform != "win32":
+    import pwd
 
 import click
 import json5
@@ -96,15 +101,53 @@ class InvalidOpenCodeConfig(ValueError):
 
 
 @dataclass(frozen=True)
+class ClaudeKeychainItem:
+    service: str
+    account: str
+
+    def read(self) -> dict[str, Any]:
+        value = self._security(["find-generic-password", "-a", self.account, "-w", "-s", self.service]).strip()
+        if re.fullmatch(r"(?:[0-9a-fA-F]{2})+", value):
+            value = bytes.fromhex(value).decode("utf-8")
+        data = json.loads(value, object_pairs_hook=_unique_object)
+        if not isinstance(data, dict) or "keychainOverflow" in data:
+            raise ValueError("Unsupported Claude credential document")
+        return data
+
+    def command(self, data: dict[str, Any]) -> str:
+        value = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii").hex()
+        command = f'add-generic-password -U -a "{self.account}" -s "{self.service}" -X "{value}"\n'
+        if len(command) >= 4096:
+            raise ValueError("Claude credential update exceeds the stdin limit")
+        return command
+
+    def write(self, data: dict[str, Any]) -> None:
+        self._security(["-i"], command=self.command(data))
+
+    @staticmethod
+    def _security(args: list[str], *, command: str | None = None) -> str:
+        try:
+            result = subprocess.run(
+                ["/usr/bin/security", *args], input=command, capture_output=True, encoding="utf-8", timeout=15
+            )
+        except subprocess.TimeoutExpired:
+            raise OSError("security timed out") from None
+        if result.returncode:
+            raise OSError("security failed")
+        return result.stdout
+
+
+@dataclass(frozen=True)
 class CredentialStore:
     agent: str
     path: Path
     entry_key: str
     fields: frozenset[str]
     section: str | None = None
+    keychain: ClaudeKeychainItem | None = None
 
     def read(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        data = self._file_data()
+        data = self.keychain.read() if self.keychain else self._file_data()
         if self.section and data and CLAUDE_CREDENTIAL_FIELDS.isdisjoint(data):
             raise ValueError("Unrecognized Claude credential document")
         entries = data.setdefault(self.section, {}) if self.section else data
@@ -158,6 +201,29 @@ class CredentialStore:
         matching = self.matching_keys(entries)
         if matching and not force:
             raise ValueError("Parallel credentials already exist")
+        self._merge_key(entries, matching, key)
+        _write_private(self.path, json.dumps(data, indent=2) + "\n")
+
+    def prepare_write(self, force: bool) -> Callable[[str], None] | None:
+        data, entries = self.read()
+        matching = self.matching_keys(entries)
+        keychain = self.keychain
+        if not keychain and not self.writable():
+            raise PermissionError
+        if matching and not force:
+            return None
+        if not keychain:
+            return partial(self.write, force=force)
+        self._merge_key(entries, matching, "")
+        keychain.command(data)
+
+        def save(key: str) -> None:
+            self._merge_key(entries, [self.entry_key], key)
+            keychain.write(data)
+
+        return save
+
+    def _merge_key(self, entries: dict[str, Any], matching: list[str], key: str) -> None:
         if self.agent == "codex":
             entry: dict[str, Any] = {
                 "server_name": "parallel",
@@ -175,7 +241,6 @@ class CredentialStore:
         for entry_key in matching:
             del entries[entry_key]
         entries[self.entry_key] = entry
-        _write_private(self.path, json.dumps(data, indent=2) + "\n")
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -183,6 +248,22 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(data) != len(pairs):
         raise ValueError("credential store JSON contains duplicate keys")
     return data
+
+
+def _claude_keychain() -> ClaudeKeychainItem | None:
+    if any(os.environ.get(name) for name in ("CLAUDE_CODE_CUSTOM_OAUTH_URL", "USE_LOCAL_OAUTH", "USE_STAGING_OAUTH")):
+        return None
+    directory = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR", os.environ.get("CLAUDE_CONFIG_DIR", ""))
+    service = "Claude Code-credentials"
+    if directory:
+        service += "-" + hashlib.sha256(unicodedata.normalize("NFC", directory).encode()).hexdigest()[:8]
+    try:
+        account = os.environ.get("USER") or (pwd.getpwuid(os.getuid()).pw_name if sys.platform != "win32" else "")
+    except (OSError, KeyError):
+        account = ""
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", account):
+        account = "claude-code-user"
+    return ClaudeKeychainItem(service, account)
 
 
 def _credential_store(config: AgentConfig) -> CredentialStore | None:
@@ -202,7 +283,8 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
                 entry_key,
                 frozenset({"server_name", "server_url", "client_id", "access_token"}),
             )
-        if sys.platform == "darwin":
+        keychain = _claude_keychain() if sys.platform == "darwin" else None
+        if sys.platform == "darwin" and keychain is None:
             return None
         directory = _env_path("CLAUDE_CONFIG_DIR", home / ".claude")
         return CredentialStore(
@@ -211,6 +293,7 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
             entry_key,
             frozenset({"serverName", "serverUrl", "accessToken", "clientId", "discoveryState"}),
             "mcpOAuth",
+            keychain,
         )
     if name == "antigravity":
         if config.path.parent.name == "antigravity" or not _antigravity_cli_installed():
@@ -493,27 +576,24 @@ def _desktop_sign_in(targets: list[str]) -> None:
 
 
 def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> None:
-    stores = []
+    writers: list[tuple[str, Callable[[str], None]]] = []
     for config in configs:
         try:
             store = _credential_store(config)
             if store is None:
                 _sign_in(config.name)
                 continue
-            _, entries = store.read()
-            if not store.writable():
-                raise PermissionError
-            matching = store.matching_keys(entries)
+            write = store.prepare_write(force)
         except (OSError, ValueError):
             _sign_in(config.name, automatic_setup_failed=True)
             continue
-        if matching and not force:
+        if write is None:
             click.echo(f"{config.name}: kept existing Parallel MCP sign-in (use --force to replace it).")
             continue
-        stores.append(store)
-    if not stores:
+        writers.append((config.name, write))
+    if not writers:
         return
-    agents = " ".join(store.agent for store in stores)
+    agents = " ".join(name for name, _ in writers)
     suffix = secrets.token_hex(8)
     key_name = f"parallel-cli MCP - {agents} - {suffix}"
     if len(key_name) > MAX_KEY_NAME_LENGTH:
@@ -527,16 +607,16 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
             "Sign in to Parallel from each agent to use the MCP.",
             err=True,
         )
-        for store in stores:
-            _sign_in(store.agent)
+        for name, _ in writers:
+            _sign_in(name)
         return
     stored = False
     try:
-        for store in stores:
+        for name, write in writers:
             try:
-                store.write(key.secret, force)
+                write(key.secret)
             except (OSError, ValueError):
-                _sign_in(store.agent, automatic_setup_failed=True)
+                _sign_in(name, automatic_setup_failed=True)
             else:
                 stored = True
     finally:

@@ -30,10 +30,10 @@ Claude's local `claude_desktop_config.json` is under `~/Library/Application Supp
 
 ## CLI agents
 
-With an active `parallel-cli login`, the command adds the sign-in URL (`https://mcp.parallel.ai/mcp?login`) without an authentication header. Where automatic sign-in is supported, the CLI creates one user-owned API key on the `parallel-cli Users` app and saves it for those agents in private, unencrypted files (`0600`), separate from their MCP config. You can revoke the key in [Parallel Platform](https://platform.parallel.ai/settings?tab=api-keys). Using `--force` replaces the Parallel MCP entry and any matching automatic sign-in details; it does not revoke the prior key.
+With an active `parallel-cli login`, the command adds the sign-in URL (`https://mcp.parallel.ai/mcp?login`) without an authentication header. Where automatic sign-in is supported, the CLI creates one user-owned API key on the `parallel-cli Users` app and saves it separately from the MCP config. For file-based setups, those files are private (`0600`) but not encrypted. You can revoke the key in [Parallel Platform](https://platform.parallel.ai/settings?tab=api-keys). Using `--force` replaces the Parallel MCP entry and any matching automatic sign-in details; it does not revoke the prior key.
 
 Each setup run gives its new key a unique name. If no agent saves the new key, the CLI tries to delete it and warns you if you need to revoke it manually.
 
-When you need to sign in yourself, the command prints the next step. For Claude Code on macOS, run `claude mcp login parallel`. For Codex, run `codex mcp login parallel` when prompted. The command can set up sign-in automatically if Codex is already configured to save sign-in details to a file.
+When you need to sign in yourself, the command prints the next step. On macOS, the command can set up Claude Code automatically if its existing sign-in data can be updated safely. Otherwise, run `claude mcp login parallel`. For Codex, run `codex mcp login parallel` when prompted. The command can set up Codex sign-in automatically if Codex is already configured to save sign-in details to a file.
 
 If you're logged out or using API-key authentication, the command configures the unauthenticated, rate-limited free MCP. It does not copy your API key into the agents. To switch to authenticated MCP, unset `PARALLEL_API_KEY` if set, run `parallel-cli login`, and rerun `configure-mcp` with `--force`.
