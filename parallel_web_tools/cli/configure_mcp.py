@@ -343,8 +343,8 @@ def _antigravity_cli_installed() -> bool:
     return bool(shutil.which("agy") or (home / ".local" / "bin" / "agy").is_file())
 
 
-def _opencode_legacy() -> bool:
-    binary = shutil.which("opencode")
+def _agent_version(name: str) -> tuple[int, int, int] | None:
+    binary = shutil.which(name)
     if binary:
         env = {key: value for key, value in os.environ.items() if key != "PARALLEL_API_KEY"}
         try:
@@ -352,11 +352,12 @@ def _opencode_legacy() -> bool:
                 [binary, "--version"], capture_output=True, text=True, timeout=5, check=True, env=env
             )
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
         version = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", result.stdout)
         if version:
-            return tuple(map(int, version.groups())) < (1, 19, 6)
-    return False
+            major, minor, patch = map(int, version.groups())
+            return major, minor, patch
+    return None
 
 
 def _load_config(name: str, path: Path) -> AgentConfig:
@@ -376,8 +377,10 @@ def _load_config(name: str, path: Path) -> AgentConfig:
         raise ValueError("Expected an object")
     parent_key = {"codex": "mcp_servers", "opencode": "mcp"}.get(name, "mcpServers")
     servers = _mapping(data, parent_key)
-    if name == "opencode" and not _opencode_legacy():
-        servers = _mapping(servers, "servers")
+    if name == "opencode":
+        version = _agent_version(name)
+        if version is None or version >= (1, 19, 6):
+            servers = _mapping(servers, "servers")
     return AgentConfig(name, path, data, servers)
 
 
@@ -506,6 +509,10 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
     failed = False
     for (name, path), targets in groups.items():
         label = ", ".join(targets)
+        if name == "pi" and (version := _agent_version(name)) is not None and version < (0, 99, 0):
+            click.echo("pi: Update to Pi 0.99.0 or later to configure Parallel MCP.", err=True)
+            failed |= not all_agents
+            continue
         try:
             config = _load_config(name, path)
         except (OSError, ValueError, TOMLKitError):

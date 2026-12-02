@@ -21,6 +21,7 @@ from parallel_web_tools.core.service import MintedMcpKey, ServiceApiError
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(mcp.sys, "platform", "linux")
     for name in (
         "CODEX_HOME",
         "APPDATA",
@@ -409,12 +410,30 @@ def test_partial_store_failure_keeps_shared_key(setup, monkeypatch):
 
 def test_all_detects_only_installed_agents(setup, monkeypatch):
     monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/" + name if name in ("agy", "pi") else None)
+    monkeypatch.setattr(mcp.subprocess, "run", Mock(return_value=SimpleNamespace(stdout="0.99.0\n")))
     result = setup.run(main, ["configure-mcp", "--all"])
     assert result.exit_code == 0, result.output
     assert "antigravity: configured" in result.output
     assert "pi: configured" in result.output
     assert "codex:" not in result.output
     assert not (setup.home / ".codex").exists()
+
+
+@pytest.mark.parametrize(("targets", "exit_code"), [(["pi", "claude"], 1), (["--all"], 0)])
+def test_pi_without_native_mcp_is_skipped(setup, monkeypatch, targets, exit_code):
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/" + name if name in ("pi", "claude") else None)
+    version = Mock(return_value=SimpleNamespace(stdout="0.85.0\n"))
+    monkeypatch.setattr(mcp.subprocess, "run", version)
+    monkeypatch.setenv("PARALLEL_API_KEY", "fixture-env-key")
+
+    result = setup.run(main, ["configure-mcp", *targets])
+
+    assert result.exit_code == exit_code, result.output
+    assert "Update to Pi 0.99.0 or later" in result.output
+    assert "claude: configured" in result.output
+    assert not (setup.home / ".pi").exists()
+    assert "PARALLEL_API_KEY" not in version.call_args.kwargs["env"]
+    setup.mint.assert_not_called()
 
 
 def test_desktop_only_uses_native_oauth_even_with_api_key_auth(setup, monkeypatch):
@@ -445,6 +464,8 @@ def test_desktop_only_uses_native_oauth_even_with_api_key_auth(setup, monkeypatc
 
 def test_all_detects_macos_desktop_apps_without_treating_shared_configs_as_cli_installs(setup, monkeypatch):
     monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda path: path.parent != Path("/Applications") and is_dir(path))
     for app in ("Claude", "Codex", "Antigravity"):
         (setup.home / f"Applications/{app}.app").mkdir(parents=True)
     first = setup.run(main, ["configure-mcp", "--all"])

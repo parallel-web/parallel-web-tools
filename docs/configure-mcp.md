@@ -12,7 +12,7 @@ Or name one or more agents explicitly:
 parallel-cli configure-mcp codex claude
 ```
 
-CLI targets are `codex`, `claude` (Claude Code), `antigravity`, `pi` (with native MCP support), and `opencode`. Desktop targets are `claude-desktop`, `codex-desktop`, and `antigravity-desktop`. The command updates user-level configuration and leaves other MCP servers alone. It skips any existing server named `parallel`; pass `--force` to replace that entry. Restart or reload the agent after configuring it.
+CLI targets are `codex`, `claude` (Claude Code), `antigravity`, `pi` (0.99.0 or later), and `opencode`. Desktop targets are `claude-desktop`, `codex-desktop`, and `antigravity-desktop`. The command updates user-level configuration and leaves other MCP servers alone. It skips any existing server named `parallel`; pass `--force` to replace that entry. Restart or reload the agent after configuring it.
 
 ## Desktop apps
 
