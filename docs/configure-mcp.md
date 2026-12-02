@@ -12,7 +12,23 @@ Or name one or more agents explicitly:
 parallel-cli configure-mcp codex claude
 ```
 
-Supported targets are `codex`, `claude` (Claude Code), `antigravity`, `pi` (with native MCP support), and `opencode`. The command updates user-level configuration and leaves other MCP servers alone. It skips any existing server named `parallel`; pass `--force` to replace that entry. Restart or reload the agent after configuring it.
+CLI targets are `codex`, `claude` (Claude Code), `antigravity`, `pi` (with native MCP support), and `opencode`. Desktop targets are `claude-desktop`, `codex-desktop`, and `antigravity-desktop`. The command updates user-level configuration and leaves other MCP servers alone. It skips any existing server named `parallel`; pass `--force` to replace that entry. Restart or reload the agent after configuring it.
+
+## Desktop apps
+
+Desktop-only setup uses `https://mcp.parallel.ai/mcp?login` even if you aren't signed in to `parallel-cli`. It does not mint a key or write any credential stores. Complete sign-in in the app.
+
+| Target | Configuration and sign-in |
+| --- | --- |
+| `claude-desktop` | The command prints the steps for [Customize → Connectors → Add custom connector](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp). Add **Parallel**, paste the URL, and choose **Sign in now**. On Team or Enterprise, an owner must first add it for the organization. Claude's [local JSON file](https://modelcontextprotocol.io/docs/develop/connect-local-servers) is for local stdio servers, so the command leaves it alone and doesn't install a bridge. |
+| `codex-desktop` | The [Codex app and CLI](https://developers.openai.com/codex/mcp) share the Streamable HTTP entry in `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows), or the configured `CODEX_HOME`. In the app, open **Settings → MCP servers** and select **Authenticate** for `parallel`. A WSL CLI uses its own Linux home unless you point it at the Windows Codex home. |
+| `antigravity-desktop` | Writes a Streamable HTTP `serverUrl` to [`~/.gemini/config/mcp_config.json`](https://antigravity.google/docs/mcp) in your home directory. Open **Customizations → Installed → MCP Servers → Authenticate**, complete the flow in your browser, and paste the code back in Antigravity if prompted. |
+
+Claude's local `claude_desktop_config.json` is under `~/Library/Application Support/Claude` on macOS, `%APPDATA%\Claude` on Windows, and `~/.config/Claude` (or `$XDG_CONFIG_HOME/Claude`) on Linux. The command uses the directory as a detection hint only.
+
+`--all` checks for common app installation or profile locations on macOS, Linux, and Windows. If it misses an app installed elsewhere, name its target explicitly. When an app and its CLI both target the same config file, the command writes it once and uses the CLI's auth mode. To switch just that shared entry to app-managed OAuth when the CLI is logged out or uses API-key authentication, select the desktop target explicitly with `--force`.
+
+## CLI agents
 
 With an active `parallel-cli login`, the command configures the sign-in URL (`https://mcp.parallel.ai/mcp?login`) without an authentication header. If at least one agent has a supported credential store, the CLI creates one user-owned API key on the `parallel-cli Users` app and shares it across those agents. It adds the key only to their credential stores, not their MCP config. File stores are private (`0600`) but not encrypted. You can revoke the key in [Parallel Platform](https://platform.parallel.ai/settings?tab=api-keys). Using `--force` replaces the Parallel MCP entry and matching credentials in supported stores; it does not revoke the prior key.
 

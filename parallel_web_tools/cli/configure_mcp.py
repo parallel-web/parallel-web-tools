@@ -24,6 +24,8 @@ from parallel_web_tools.core.auth import ReauthenticationRequired, get_control_a
 from parallel_web_tools.core.service import ServiceApiError, create_cli_mcp_key, delete_cli_mcp_key
 
 AGENTS = ("codex", "claude", "antigravity", "pi", "opencode")
+DESKTOP_TARGETS = ("claude-desktop", "codex-desktop", "antigravity-desktop")
+SHARED_CONFIG = {"codex-desktop": "codex", "antigravity-desktop": "antigravity"}
 MAX_KEY_NAME_LENGTH = 64
 MCP_URL = "https://mcp.parallel.ai/mcp"
 LOGIN_URL = f"{MCP_URL}?login"
@@ -33,6 +35,10 @@ SIGN_IN = {
     "antigravity": "open the agent's MCP manager and authenticate the parallel server",
     "pi": "pi mcp login parallel",
     "opencode": "opencode mcp auth parallel",
+}
+DESKTOP_SIGN_IN = {
+    "codex-desktop": "in Codex, open Settings → MCP servers and select Authenticate for parallel",
+    "antigravity-desktop": "in Antigravity, open Customizations → Installed → MCP Servers and select Authenticate for parallel",
 }
 CLAUDE_CREDENTIAL_FIELDS = frozenset(
     {
@@ -232,7 +238,9 @@ def _env_path(name: str, default: Path) -> Path:
 def _paths() -> dict[str, Path]:
     home = Path.home()
     claude_dir = _env_path("CLAUDE_CONFIG_DIR", home)
-    antigravity = home / ".gemini" / "config" / "mcp_config.json"
+    codex = _env_path("CODEX_HOME", home / ".codex") / "config.toml"
+    antigravity_desktop = home / ".gemini" / "config" / "mcp_config.json"
+    antigravity = antigravity_desktop
     legacy_antigravity = home / ".gemini" / "antigravity" / "mcp_config.json"
     if not antigravity.exists() and legacy_antigravity.exists():
         antigravity = legacy_antigravity
@@ -241,12 +249,91 @@ def _paths() -> dict[str, Path]:
     if (opencode_dir / "opencode.jsonc").exists():
         opencode = opencode_dir / "opencode.jsonc"
     return {
-        "codex": _env_path("CODEX_HOME", home / ".codex") / "config.toml",
+        "codex": codex,
         "claude": claude_dir / ".claude.json",
         "antigravity": antigravity,
         "pi": _env_path("PI_CODING_AGENT_DIR", home / ".pi" / "agent") / "mcp.json",
         "opencode": _env_path("OPENCODE_CONFIG", opencode),
+        "codex-desktop": codex,
+        "antigravity-desktop": antigravity_desktop,
     }
+
+
+def _claude_desktop_config() -> Path | None:
+    home = Path.home()
+    if sys.platform == "darwin":
+        root = home / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        root = _env_path("APPDATA", home / "AppData" / "Roaming")
+    elif sys.platform.startswith("linux"):
+        root = _env_path("XDG_CONFIG_HOME", home / ".config")
+    else:
+        return None
+    return root / "Claude" / "claude_desktop_config.json"
+
+
+def _desktop_installed(name: str) -> bool:
+    home = Path.home()
+    if name == "claude-desktop":
+        config = _claude_desktop_config()
+        if config is not None and config.parent.is_dir():
+            return True
+    if name == "antigravity-desktop" and (home / ".gemini" / "antigravity").is_dir():
+        return True
+    if sys.platform == "darwin":
+        bundles = {
+            "claude-desktop": ("Claude.app",),
+            "codex-desktop": ("Codex.app", "ChatGPT.app"),
+            "antigravity-desktop": ("Antigravity.app",),
+        }
+        return any(
+            (root / bundle).is_dir()
+            for root in (Path("/Applications"), home / "Applications")
+            for bundle in bundles[name]
+        )
+    if sys.platform.startswith("linux"):
+        executable = {
+            "claude-desktop": "claude-desktop",
+            "codex-desktop": "chatgpt",
+            "antigravity-desktop": "antigravity",
+        }
+        return shutil.which(executable[name]) is not None
+    if sys.platform == "win32":
+        local = _env_path("LOCALAPPDATA", home / "AppData" / "Local")
+        if name == "codex-desktop" and any(
+            (local / "Packages" / f"OpenAI.{package}_2p2nqsd0c76g0").is_dir()
+            for package in ("Codex", "ChatGPT-Desktop")
+        ):
+            return True
+        programs = local / "Programs"
+        executables = {
+            "claude-desktop": (("Claude", "Claude.exe"),),
+            "codex-desktop": (("Codex", "Codex.exe"), ("ChatGPT", "ChatGPT.exe")),
+            "antigravity-desktop": (("Antigravity", "Antigravity.exe"),),
+        }
+        aliases = {
+            "claude-desktop": ("claude-desktop.exe",),
+            "codex-desktop": ("ChatGPT.exe",),
+            "antigravity-desktop": ("Antigravity.exe",),
+        }
+        return any((programs / directory / exe).is_file() for directory, exe in executables[name]) or any(
+            shutil.which(alias) for alias in aliases[name]
+        )
+    return False
+
+
+def _detected_targets(paths: dict[str, Path]) -> list[str]:
+    desktop = [name for name in DESKTOP_TARGETS if _desktop_installed(name)]
+    shared = {SHARED_CONFIG[name] for name in desktop if name in SHARED_CONFIG}
+    cli = []
+    for name in AGENTS:
+        if name in shared:
+            installed = _antigravity_cli_installed() if name == "antigravity" else bool(shutil.which(name))
+        else:
+            installed = _installed(name, paths[name])
+        if installed:
+            cli.append(name)
+    return cli + desktop
 
 
 def _installed(name: str, path: Path) -> bool:
@@ -336,6 +423,12 @@ def _sign_in(name: str, reason: str) -> None:
     click.echo(f"{name}: {reason}. To sign in to Parallel, {SIGN_IN[name]}.", err=True)
 
 
+def _desktop_sign_in(targets: list[str]) -> None:
+    for name in targets:
+        if name in DESKTOP_SIGN_IN:
+            click.echo(f"{name}: If sign-in is needed, {DESKTOP_SIGN_IN[name]}.")
+
+
 def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> None:
     stores = []
     for config in configs:
@@ -400,43 +493,71 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
 
 
 @click.command()
-@click.argument("agents", nargs=-1, type=click.Choice(AGENTS))
+@click.argument("agents", nargs=-1, type=click.Choice((*AGENTS, *DESKTOP_TARGETS)))
 @click.option("--all", "all_agents", is_flag=True, help="Configure all detected agents.")
 @click.option("--force", is_flag=True, help="Replace existing Parallel MCP entries.")
 def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> None:
-    """Set up the Parallel MCP in coding agents."""
+    """Set up the Parallel MCP in coding agents and desktop apps."""
     if all_agents == bool(agents):
         raise click.UsageError("Specify one or more agents or --all, but not both.")
     paths = _paths()
-    names = [name for name in AGENTS if _installed(name, paths[name])] if all_agents else list(dict.fromkeys(agents))
+    names = _detected_targets(paths) if all_agents else list(dict.fromkeys(agents))
     if not names:
         click.echo("No supported coding agents detected.")
         return
+    if "claude-desktop" in names:
+        click.echo(
+            "claude-desktop: In Claude, open Customize → Connectors → + Add → Add custom connector. "
+            f"Name it Parallel, enter {LOGIN_URL}, choose Sign in now, and finish in your browser. "
+            "On Team or Enterprise, ask an owner to add it in Organization settings → Connectors."
+        )
+    groups: dict[tuple[str, Path], list[str]] = {}
+    for name in names:
+        if name != "claude-desktop":
+            groups.setdefault((SHARED_CONFIG.get(name, name), paths[name]), []).append(name)
+
     pending = []
     failed = False
-    for name in names:
+    for (name, path), targets in groups.items():
+        label = ", ".join(targets)
         try:
-            config = _load_config(name, paths[name])
+            config = _load_config(name, path)
         except (OSError, ValueError, TOMLKitError):
-            click.echo(f"{name}: could not read a valid configuration at {paths[name]}.", err=True)
+            click.echo(f"{label}: could not read a valid configuration at {path}.", err=True)
             failed = True
             continue
         if "parallel" in config.servers and not force:
-            click.echo(f"{name}: Parallel MCP already configured (use --force to replace it).")
+            click.echo(f"{label}: Parallel MCP already configured (use --force to replace it).")
+            entry = config.servers["parallel"]
+            if isinstance(entry, MutableMapping) and LOGIN_URL in (entry.get("url"), entry.get("serverUrl")):
+                _desktop_sign_in(targets)
         else:
-            pending.append(config)
+            pending.append((config, targets))
     if pending:
-        token = _control_token()
+        token = _control_token() if any(config.name in targets for config, targets in pending) else None
         configured = []
-        for config in pending:
+        for config, targets in pending:
+            label = ", ".join(targets)
+            cli = config.name in targets
+            url = LOGIN_URL if token or not cli else MCP_URL
             try:
-                config.write(LOGIN_URL if token else MCP_URL)
+                config.write(url)
             except (OSError, ValueError, TOMLKitError):
-                click.echo(f"{config.name}: could not write configuration at {config.path}.", err=True)
+                click.echo(f"{label}: could not write configuration at {config.path}.", err=True)
                 failed = True
             else:
-                click.echo(f"{config.name}: configured Parallel MCP in {config.path}.")
-                configured.append(config)
+                click.echo(f"{label}: configured Parallel MCP in {config.path}.")
+                if cli:
+                    configured.append(config)
+                if url == LOGIN_URL:
+                    _desktop_sign_in(targets)
+                else:
+                    for name in targets:
+                        if name in DESKTOP_SIGN_IN:
+                            click.echo(
+                                f"{name}: Shares the CLI's free MCP entry. "
+                                f"To use app sign-in, run parallel-cli configure-mcp {name} --force."
+                            )
         if token:
             _seed_credentials(configured, token, force)
     if failed:

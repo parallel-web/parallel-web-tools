@@ -23,6 +23,8 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for name in (
         "CODEX_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
         "CLAUDE_CONFIG_DIR",
         "PI_CODING_AGENT_DIR",
         "XDG_CONFIG_HOME",
@@ -405,6 +407,115 @@ def test_all_detects_only_installed_agents(setup, monkeypatch):
     assert "pi: configured" in result.output
     assert "codex:" not in result.output
     assert not (setup.home / ".codex").exists()
+
+
+def test_desktop_only_uses_native_oauth_even_with_api_key_auth(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    monkeypatch.setenv("PARALLEL_API_KEY", "fixture-env-key")
+    desktop_config = setup.home / "Library/Application Support/Claude/claude_desktop_config.json"
+    desktop_config.parent.mkdir(parents=True)
+    desktop_config.write_text('{"mcpServers":{"other":{"command":"example"}}}')
+    monkeypatch.setattr(ctypes, "CDLL", Mock(side_effect=AssertionError("unexpected Keychain framework access")))
+    monkeypatch.setattr(mcp.subprocess, "run", Mock(side_effect=AssertionError("unexpected subprocess")))
+    result = setup.run(main, ["configure-mcp", *mcp.DESKTOP_TARGETS, "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Add custom connector. Name it Parallel, enter {mcp.LOGIN_URL}" in result.output
+    assert "Settings → MCP servers" in result.output
+    assert "Customizations → Installed → MCP Servers" in result.output
+    assert desktop_config.read_text() == '{"mcpServers":{"other":{"command":"example"}}}'
+    codex = setup.home / ".codex/config.toml"
+    anti = setup.home / ".gemini/config/mcp_config.json"
+    assert tomlkit.parse(codex.read_text()).unwrap()["mcp_servers"]["parallel"] == {"url": mcp.LOGIN_URL}
+    assert json.loads(anti.read_text()) == {"mcpServers": {"parallel": {"serverUrl": mcp.LOGIN_URL}}}
+    assert "fixture-env-key" not in result.output
+    assert not (setup.home / ".codex/.credentials.json").exists()
+    assert not (setup.home / ".gemini/antigravity-cli/mcp_oauth_tokens.json").exists()
+    setup.control.assert_not_called()
+    setup.mint.assert_not_called()
+
+
+def test_all_detects_macos_desktop_apps_without_treating_shared_configs_as_cli_installs(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "darwin")
+    for app in ("Claude", "Codex", "Antigravity"):
+        (setup.home / f"Applications/{app}.app").mkdir(parents=True)
+    first = setup.run(main, ["configure-mcp", "--all"])
+    second = setup.run(main, ["configure-mcp", "--all", "--force"])
+
+    for result in (first, second):
+        assert result.exit_code == 0, result.output
+        assert "claude-desktop: In Claude" in result.output
+        assert "codex-desktop: configured" in result.output
+        assert "antigravity-desktop: configured" in result.output
+        assert "codex:" not in result.output
+        assert "antigravity:" not in result.output
+    setup.control.assert_not_called()
+    setup.mint.assert_not_called()
+
+
+def test_all_detects_windows_desktop_apps(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "win32")
+    roaming = setup.home / "roaming"
+    local = setup.home / "local"
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    (roaming / "Claude").mkdir(parents=True)
+    (local / "Packages/OpenAI.Codex_2p2nqsd0c76g0").mkdir(parents=True)
+    exe = local / "Programs/Antigravity/Antigravity.exe"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    result = setup.run(main, ["configure-mcp", "--all"])
+
+    assert result.exit_code == 0, result.output
+    assert all(f"{name}:" in result.output for name in mcp.DESKTOP_TARGETS)
+    assert not (roaming / "Claude/claude_desktop_config.json").exists()
+    setup.mint.assert_not_called()
+
+
+def test_all_detects_linux_desktop_executables_without_minting(setup, monkeypatch):
+    monkeypatch.setattr(mcp.sys, "platform", "linux")
+    executables = {"claude-desktop", "chatgpt", "antigravity"}
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/" + name if name in executables else None)
+    result = setup.run(main, ["configure-mcp", "--all"])
+
+    assert result.exit_code == 0, result.output
+    assert all(f"{name}:" in result.output for name in mcp.DESKTOP_TARGETS)
+    assert "antigravity:" not in result.output
+    setup.control.assert_not_called()
+    setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize("authenticated", [True, False])
+def test_shared_desktop_and_cli_configs_written_once_preserving_cli_auth(setup, monkeypatch, authenticated):
+    monkeypatch.setattr(mcp.sys, "platform", "linux")
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/agy" if name == "agy" else None)
+    if authenticated:
+        setup.control.side_effect = None
+        setup.control.return_value = "fixture-control"
+    codex = setup.home / ".codex/config.toml"
+    codex.parent.mkdir()
+    codex.write_text('mcp_oauth_credentials_store = "file"\n[mcp_servers.other]\ncommand = "example"\n')
+    write = Mock(side_effect=mcp.AgentConfig.write)
+    monkeypatch.setattr(mcp.AgentConfig, "write", lambda config, url: write(config, url))
+    result = setup.run(
+        main, ["configure-mcp", "codex-desktop", "codex", "antigravity", "antigravity-desktop", "--force"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "codex-desktop, codex: configured" in result.output
+    assert "antigravity, antigravity-desktop: configured" in result.output
+    assert write.call_count == 2
+    assert tomlkit.parse(codex.read_text()).unwrap()["mcp_servers"]["other"] == {"command": "example"}
+    if authenticated:
+        _assert_minted_for(setup, "codex antigravity")
+        assert "Settings → MCP servers" in result.output
+        assert "Customizations → Installed → MCP Servers" in result.output
+        assert all(call.args[1] == mcp.LOGIN_URL for call in write.call_args_list)
+    else:
+        setup.mint.assert_not_called()
+        assert "unauthenticated, free Parallel MCP" in result.output
+        assert "parallel-cli configure-mcp codex-desktop --force" in result.output
+        assert all(call.args[1] == mcp.MCP_URL for call in write.call_args_list)
 
 
 def test_no_targets_does_not_check_auth(setup, monkeypatch):
