@@ -74,6 +74,7 @@ from parallel_web_tools.core import (
     validate_memory_scope_key,
 )
 from parallel_web_tools.core.deprecation import record_body_warnings
+from parallel_web_tools.core.runner import UnsupportedBasisSourceError, validate_basis_source
 
 # Standalone CLI (PyInstaller) has limited features to reduce bundle size
 # YAML config and interactive planner require: pip install parallel-web-tools[cli]
@@ -1881,8 +1882,8 @@ def enrich_run(
             assert source is not None
             assert target is not None
 
-            if include_basis and source_type not in ("csv", "json"):
-                raise click.UsageError("--include-basis is only supported for CSV and JSON enrichment.")
+            if include_basis:
+                validate_basis_source(source_type)
 
             src_cols = parse_columns(source_columns)
             assert src_cols is not None  # Validated above
@@ -2020,7 +2021,7 @@ def enrich_run(
 
     except FileNotFoundError as e:
         _handle_error(e, output_json=output_json, exit_code=EXIT_BAD_INPUT)
-    except (click.BadParameter, click.UsageError) as e:
+    except (click.BadParameter, click.UsageError, UnsupportedBasisSourceError) as e:
         _handle_error(e, output_json=output_json, exit_code=EXIT_BAD_INPUT, prefix="Invalid input")
     except Exception as e:
         _handle_error(e, output_json=output_json, prefix="Error during enrichment")

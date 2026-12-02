@@ -8,6 +8,16 @@ from parallel_web_tools.core.schema import InputSchema, SourceType, load_schema,
 logger = logging.getLogger(__name__)
 
 
+class UnsupportedBasisSourceError(ValueError):
+    """Raised when research basis is requested for an unsupported source."""
+
+
+def validate_basis_source(source_type: str) -> None:
+    """Require a file source that supports research basis output."""
+    if source_type not in (SourceType.CSV.value, SourceType.JSON.value):
+        raise UnsupportedBasisSourceError("--include-basis is only supported for CSV and JSON enrichment.")
+
+
 def _run_processor(
     parsed_schema: InputSchema,
     no_wait: bool = False,
@@ -16,8 +26,8 @@ def _run_processor(
     include_basis: bool = False,
 ) -> dict | None:
     """Run the appropriate processor for the given schema."""
-    if include_basis and parsed_schema.source_type not in (SourceType.CSV, SourceType.JSON):
-        raise ValueError("--include-basis is only supported for CSV and JSON enrichment.")
+    if include_basis:
+        validate_basis_source(parsed_schema.source_type.value)
 
     match parsed_schema.source_type:
         case SourceType.CSV:

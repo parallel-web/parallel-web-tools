@@ -2340,7 +2340,8 @@ class TestEnrichBasis:
             "error": {"message": f"Config file not found: {config}", "type": "FileNotFoundError"},
         }
 
-    def test_unsupported_source_is_rejected_before_intent_suggestion(self, runner):
+    @pytest.mark.parametrize("wait_options", [[], ["--no-wait"]])
+    def test_unsupported_source_is_rejected_before_intent_suggestion(self, runner, wait_options):
         with mock.patch("parallel_web_tools.cli.commands.suggest_from_intent") as suggest:
             result = runner.invoke(
                 main,
@@ -2359,9 +2360,30 @@ class TestEnrichBasis:
                     "Find the executive team",
                     "--include-basis",
                     "--json",
+                    *wait_options,
                 ],
             )
         suggest.assert_not_called()
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "only supported for CSV and JSON enrichment" in json.loads(result.stdout)["error"]["message"]
+
+    @pytest.mark.parametrize("wait_options", [[], ["--no-wait"]])
+    def test_unsupported_yaml_source_is_reported_as_invalid_input(self, runner, tmp_path, wait_options):
+        config = tmp_path / "config.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    "source_type": "BIGQUERY",
+                    "source": "dataset.inputs",
+                    "target": "dataset.outputs",
+                    "source_columns": [{"name": "company", "description": "Name"}],
+                    "enriched_columns": [{"name": "ceo", "description": "CEO name"}],
+                }
+            )
+        )
+
+        result = runner.invoke(main, ["enrich", "run", str(config), "--include-basis", "--json", *wait_options])
+
         assert result.exit_code == EXIT_BAD_INPUT
         assert "only supported for CSV and JSON enrichment" in json.loads(result.stdout)["error"]["message"]
 
