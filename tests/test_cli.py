@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from parallel.types.decision_response import DecisionResponse
 
 from parallel_web_tools.cli.commands import (
     EXIT_API_ERROR,
@@ -1112,6 +1113,171 @@ class TestValidateEnrichArgs:
     def test_all_none_does_not_raise(self):
         """Should not raise when all args are None (no partial args)."""
         validate_enrich_args(None, None, None, None, None, None)
+
+
+@pytest.fixture
+def decide_response(mock_cli_client):
+    def set_answers(answers):
+        response = DecisionResponse.model_validate(
+            {
+                "answers": answers,
+                "citations": [{"title": "Example forecast", "url": "https://example.com/", "excerpts": []}],
+                "decision_id": "decisions_test",
+                "mode": "fast",
+                "usage": {"input_tokens": 42, "output_tokens": 0},
+            }
+        )
+        mock_cli_client.decisions.create.return_value = response
+        return response
+
+    return set_answers
+
+
+class TestDecideCommand:
+    @pytest.mark.parametrize(
+        ("probability", "display"),
+        [(0.72, "true (72% chance true)"), (0.5, "true (50% chance true)"), (0.42, "false (42% chance true)")],
+    )
+    def test_default_noul_from_stdin(self, runner, mock_cli_client, decide_response, probability, display):
+        decide_response({"answer": {"type": "noul", "noul": probability}})
+        result = runner.invoke(main, ["decide", "-"], input="Will it rain tomorrow?\n")
+
+        assert result.exit_code == 0
+        assert result.output.strip() == display
+        mock_cli_client.decisions.create.assert_called_once_with(
+            questions={"answer": {"type": "noul", "instructions": "Will it rain tomorrow?"}},
+            state=None,
+            advanced_settings=None,
+        )
+
+    def test_mixed_questions_and_settings(self, runner, mock_cli_client, decide_response, tmp_path):
+        questions_file = tmp_path / "questions.json"
+        extra = {"type": "noul", "instructions": "Is it windy?", "criteria": {"true": "Windy", "false": "Still"}}
+        questions_file.write_text(json.dumps({"wind": extra}))
+        state_file = tmp_path / "state.json"
+        state_file.write_text('{"city":"San Francisco"}')
+        out = tmp_path / "output.json"
+        response = decide_response(
+            {
+                "answer": {"type": "noul", "noul": 0.72},
+                "wind": {"type": "refusal"},
+                "gear": {"type": "choice", "choice": "umbrella", "probabilities": {"umbrella": 0.8, "none": 0.2}},
+                "rain": {
+                    "type": "score",
+                    "score": 0.65,
+                    "legend": {"0": "Dry", "1": "Wet"},
+                    "probabilities": {"0": 0.35, "1": 0.65},
+                    "confidence": 0.9,
+                },
+            }
+        )
+        result = runner.invoke(
+            main,
+            [
+                "decide",
+                "Will it rain tomorrow?",
+                "--questions-file",
+                str(questions_file),
+                "--choice",
+                "gear=What should I bring?",
+                "--option",
+                "gear.umbrella=An umbrella",
+                "--option",
+                "gear.none=Nothing",
+                "--score",
+                "rain=How wet?",
+                "--level",
+                "rain=Dry",
+                "--level",
+                "rain=Wet",
+                "--state-file",
+                str(state_file),
+                "--after-date",
+                "2026-01-01",
+                "--location",
+                "us",
+                "--no-excerpts",
+                "-o",
+                str(out),
+            ],
+            terminal_width=120,
+        )
+
+        assert result.exit_code == 0
+        for text in ("Question", "Probabilities", "Confidence", "true: 72%", "refused", "umbrella", "0.65", "90%"):
+            assert text in result.output
+        assert result.output.index("Example forecast — https://example.com/") < result.output.index("decisions_test")
+        assert json.loads(out.read_text()) == response.to_dict()
+        mock_cli_client.decisions.create.assert_called_once_with(
+            questions={
+                "answer": {"type": "noul", "instructions": "Will it rain tomorrow?"},
+                "wind": extra,
+                "gear": {
+                    "type": "choice",
+                    "instructions": "What should I bring?",
+                    "criteria": {"umbrella": "An umbrella", "none": "Nothing"},
+                },
+                "rain": {"type": "score", "instructions": "How wet?", "criteria": ["Dry", "Wet"]},
+            },
+            state={"city": "San Francisco"},
+            advanced_settings={"after_date": "2026-01-01", "location": "us", "include_excerpts": False},
+        )
+
+    @pytest.mark.parametrize(
+        ("args", "stdin", "state"), [(["--state", "-"], "[1, null]", [1, None]), (["--state", "false"], "", False)]
+    )
+    def test_json_flags_and_state(self, runner, mock_cli_client, decide_response, args, stdin, state):
+        questions = {"rain": {"type": "noul", "instructions": "Is it raining?"}}
+        response = decide_response({"rain": {"type": "noul", "noul": 0.01}, "wind": {"type": "noul", "noul": 0.7}})
+        result = runner.invoke(
+            main,
+            ["decide", "--questions", json.dumps(questions), "--noul", "wind=Is it windy?", "--json", *args],
+            input=stdin,
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.output) == response.to_dict()
+        mock_cli_client.decisions.create.assert_called_once_with(
+            questions={**questions, "wind": {"type": "noul", "instructions": "Is it windy?"}},
+            state=state,
+            advanced_settings=None,
+        )
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            ([], "Provide at least one question"),
+            (["--questions", "{}"], "Provide at least one question"),
+            (["--questions", "[]"], "require a JSON object"),
+            (["--questions", "{"], "Could not read JSON for --questions"),
+            (["Will it rain?", "--state-file", "missing.json"], "Could not read JSON for --state"),
+            (["--noul", "foo"], "--noul expects NAME=TEXT"),
+            (["Will it rain?", "--noul", "answer=Is it windy?"], "Duplicate question name: 'answer'"),
+            (
+                ["--questions", '{"wind":{"type":"noul","instructions":"Windy?"}}', "--noul", "wind=Same?"],
+                "Duplicate question name: 'wind'",
+            ),
+            (["--choice", "foo=Which?", "--option", "foo=Missing dot"], "--option expects NAME.OPT=DESC"),
+            (["--choice", "foo=Which?"], "needs at least two --option values"),
+            (["--option", "foo.first=First"], "--option has no matching --choice"),
+            (["--score", "foo=How much?", "--level", "foo=Low"], "needs at least two --level values"),
+            (["--level", "foo=Low"], "--level has no matching --score"),
+            (["-", "--state", "-"], "Read either QUESTION or --state from stdin, not both."),
+        ],
+    )
+    def test_invalid_input(self, runner, mock_cli_client, args, message):
+        result = runner.invoke(main, ["decide", *args])
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert message in result.output
+        mock_cli_client.decisions.create.assert_not_called()
+
+    def test_api_error(self, runner, mock_cli_client):
+        mock_cli_client.decisions.create.side_effect = RuntimeError("Decisions unavailable")
+        result = runner.invoke(main, ["decide", "Will it rain?", "--json"])
+
+        assert result.exit_code == EXIT_API_ERROR
+        assert json.loads(result.output) == {"error": {"message": "Decisions unavailable", "type": "RuntimeError"}}
 
 
 class TestSearchCommandMocked:
