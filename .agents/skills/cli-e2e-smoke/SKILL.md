@@ -36,7 +36,7 @@ uv run --locked python scripts/cli_smoke.py --live --case enrich
 uv run --locked python scripts/cli_smoke.py --live --expensive
 ```
 
-Live `--case` names are `web`, `research`, `enrich`, `findall`, `monitor`, `memory`,
+Live `--case` names are `web`, `decide`, `research`, `enrich`, `findall`, `monitor`, `memory`,
 `skills`, and `local`; repeat the flag to select multiple cases. Dependencies share
 a newly created run within each case.
 
