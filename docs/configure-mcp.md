@@ -40,4 +40,6 @@ If you're logged out or using API-key authentication, the command configures the
 
 OpenCode merges settings from multiple files. If more than one user configuration file defines `parallel`, keep the entry in one of the files listed by the command before retrying with `--force`.
 
+If you set `OPENCODE_CONFIG_CONTENT`, edit that inline config directly or unset the variable before running the command.
+
 If an OpenCode config uses `{env:...}` or `{file:...}` in top-level keys or MCP server names, edit the config directly or use literal names and retry. For manual setup, add a `remote` server named `parallel` under `mcp`. Use `https://mcp.parallel.ai/mcp` with `"oauth": false` for free access, or use `https://mcp.parallel.ai/mcp?login` and run `opencode mcp auth parallel` to sign in. Substitutions in values are preserved.

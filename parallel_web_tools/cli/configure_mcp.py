@@ -774,6 +774,13 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             click.echo("pi: Update to Pi 0.99.0 or later to configure Parallel MCP.", err=True)
             failed |= not all_agents
             continue
+        if name == "opencode" and os.environ.get("OPENCODE_CONFIG_CONTENT"):
+            click.echo(
+                "opencode: Edit the inline config directly, or unset OPENCODE_CONFIG_CONTENT and retry.",
+                err=True,
+            )
+            failed = True
+            continue
         try:
             if name == "opencode":
                 config, shadowed = _load_opencode(path, opencode_layers, force)

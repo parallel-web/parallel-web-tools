@@ -36,6 +36,7 @@ def setup(tmp_path, monkeypatch):
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_CONFIG_DIR",
         "PARALLEL_API_KEY",
     ):
@@ -821,6 +822,32 @@ def test_opencode_substituted_keys_leave_all_layers_intact(setup, monkeypatch, d
         assert "Edit the OpenCode config directly" in result.output
     assert (lower.read_bytes(), upper.read_bytes()) == before
     setup.control.assert_not_called()
+    setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_opencode_inline_config_leaves_files_untouched(setup, monkeypatch, force):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    path = directory / "opencode.jsonc"
+    original = b'{"autoupdate": false}\n'
+    path.write_bytes(original)
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        '{"mcp":{"parallel":{"type":"remote","url":"https://private-fixture.invalid"}}}',
+    )
+
+    options = ["--force", "claude"] if force else []
+    result = setup.run(main, ["configure-mcp", "opencode", *options])
+
+    assert result.exit_code == 1, result.output
+    assert "unset OPENCODE_CONFIG_CONTENT" in result.output
+    assert "private-fixture.invalid" not in result.output
+    assert path.read_bytes() == original
+    if force:
+        assert "claude: configured Parallel MCP" in result.output
+    else:
+        setup.control.assert_not_called()
     setup.mint.assert_not_called()
 
 
