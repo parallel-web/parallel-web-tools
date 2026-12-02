@@ -1788,7 +1788,7 @@ requires-dist = [
     { name = "datamodel-code-generator", extras = ["ruff"], marker = "extra == 'dev'", specifier = ">=0.26.0" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.25.0" },
-    { name = "json5", specifier = ">=0.9" },
+    { name = "json5", specifier = ">=0.11" },
     { name = "nest-asyncio", marker = "extra == 'duckdb'", specifier = ">=1.6.0" },
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=2.3.0" },
     { name = "parallel-web", specifier = ">=1.6.0,<2" },

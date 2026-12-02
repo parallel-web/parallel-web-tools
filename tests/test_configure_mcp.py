@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import json5
 import pytest
 import tomlkit
 from click.testing import CliRunner
@@ -749,9 +750,42 @@ def test_flat_opencode_config_preserves_other_entries(setup, monkeypatch):
     path.write_text('// OpenCode config\n{"mcp": {"other": {"type": "remote", "url": "https://example.com"},},}')
     result = setup.run(main, ["configure-mcp", "opencode"])
     assert result.exit_code == 0, result.output
-    servers = json.loads(path.read_text())["mcp"]
+    servers = json5.loads(path.read_text())["mcp"]
+    assert path.read_text().startswith("// OpenCode config\n")
     assert servers["other"] == {"type": "remote", "url": "https://example.com"}
     assert servers["parallel"] == {"url": mcp.MCP_URL, "type": "remote", "oauth": False}
+
+
+def test_opencode_preserves_raw_substitutions_and_escaped_braces(setup):
+    path = setup.home / ".config/opencode/opencode.jsonc"
+    path.parent.mkdir(parents=True)
+    original = r"""{
+  // OpenCode resolves substitutions before it parses JSONC.
+  "username": "{file:./café.txt}",
+  "instructions": ["\u007bfile:./literal.txt}"],
+  "mcp": {
+    "servers": {
+      "parallel": {"type": "remote", "url": "https://example.invalid/mcp"}
+      /* Preserve neighboring trivia when removing the duplicate. */
+    },
+    "parallel": {"type": "remote", "url": "https://example.invalid/mcp"}
+  }
+}
+"""
+    path.write_text(original, encoding="utf-8")
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+
+    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+
+    assert result.exit_code == 0, result.output
+    changed = path.read_text(encoding="utf-8")
+    assert '"username": "{file:./café.txt}"' in changed
+    assert r'"instructions": ["\u007bfile:./literal.txt}"]' in changed
+    assert "/* Preserve neighboring trivia when removing the duplicate. */" in changed
+    servers = json5.loads(changed)["mcp"]
+    assert servers == {"servers": {}, "parallel": {"type": "remote", "url": mcp.LOGIN_URL}}
+    _assert_minted_for(setup, "opencode")
 
 
 def test_opencode_preserves_existing_parallel_in_lower_priority_config(setup):

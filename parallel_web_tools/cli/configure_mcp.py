@@ -65,7 +65,6 @@ class AgentConfig:
     path: Path
     data: MutableMapping[str, Any]
     servers: MutableMapping[str, Any]
-    alternate_servers: MutableMapping[str, Any] | None = None
 
     def write(self, url: str) -> None:
         entry: dict[str, Any] = {"url": url}
@@ -73,21 +72,109 @@ class AgentConfig:
             entry = {"serverUrl": url}
         elif self.name == "claude":
             entry["type"] = "http"
-        elif self.name == "opencode":
-            entry["type"] = "remote"
-            if url != LOGIN_URL:
-                entry["oauth"] = False
-        self._clear_alternate()
         self.servers["parallel"] = entry
-        self._save()
-
-    def _clear_alternate(self) -> None:
-        if self.alternate_servers is not None:
-            self.alternate_servers.pop("parallel", None)
-
-    def _save(self) -> None:
         content = tomlkit.dumps(self.data) if self.name == "codex" else json.dumps(self.data, indent=2) + "\n"
         _write_private(self.path, content)
+
+
+_JSON5_TRIVIA = re.compile(r"(?:[\s\ufeff]+|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)*")
+_JSON5_KEY = re.compile(r"""("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^\s\ufeff:/]+)""")
+
+
+@dataclass(frozen=True)
+class Json5Member:
+    start: int
+    value_start: int
+    end: int
+    comma: int | None
+
+
+def _json5_members(source: str, opening: int) -> dict[str, Json5Member]:
+    """Find member spans in an object already validated by json5.loads."""
+    members = {}
+    position = _json5_trivia_end(source, opening + 1)
+    while source[position : position + 1] != "}":
+        key = _JSON5_KEY.match(source, position)
+        if key is None:
+            raise ValueError("Expected a configuration key")
+        name = next(iter(json5.loads("{" + key[0] + ":null}")))
+        colon = _json5_trivia_end(source, key.end())
+        value_start = _json5_trivia_end(source, colon + 1)
+        _, error, end = json5.parse(source, start=value_start, consume_trailing=False)
+        if error:
+            raise ValueError("Expected a configuration value")
+        delimiter = _json5_trivia_end(source, end)
+        comma = delimiter if source[delimiter] == "," else None
+        members[name] = Json5Member(position, value_start, end, comma)
+        position = _json5_trivia_end(source, comma + 1) if comma is not None else delimiter
+    return members
+
+
+def _json5_trivia_end(source: str, position: int) -> int:
+    match = _JSON5_TRIVIA.match(source, position)
+    assert match is not None
+    return match.end()
+
+
+@dataclass
+class OpenCodeConfig(AgentConfig):
+    source: str
+    nested: bool = False
+    remove_nested_parallel: bool = False
+
+    def write(self, url: str) -> None:
+        entry: dict[str, Any] = {"url": url, "type": "remote"}
+        if url != LOGIN_URL:
+            entry["oauth"] = False
+        _write_private(self.path, self._with_parallel(entry))
+
+    def _with_parallel(self, entry: dict[str, Any]) -> str:
+        if not self.source.strip():
+            return json.dumps({"mcp": {"parallel": entry}}, indent=2) + "\n"
+
+        # OpenCode substitutes variables before parsing JSONC. Keep the original
+        # spelling of unrelated values, including Unicode paths and escapes.
+        opening = _json5_trivia_end(self.source, 0)
+        members = _json5_members(self.source, opening)
+        if "mcp" not in members:
+            return self._insert(opening, members, "mcp", {"parallel": entry})
+
+        opening = members["mcp"].value_start
+        members = _json5_members(self.source, opening)
+        if self.nested:
+            opening = members["servers"].value_start
+            members = _json5_members(self.source, opening)
+        parallel = members.get("parallel")
+        if parallel is None:
+            return self._insert(opening, members, "parallel", entry)
+
+        edits = [(parallel.value_start, parallel.end, json.dumps(entry))]
+        if self.remove_nested_parallel:
+            nested = _json5_members(self.source, members["servers"].value_start)
+            duplicate = nested["parallel"]
+            comma = duplicate.comma
+            if comma is None:
+                comma = next(
+                    (member.comma for member in reversed(nested.values()) if member.start < duplicate.start), None
+                )
+            edits.append((duplicate.start, duplicate.end, ""))
+            if comma is not None:
+                edits.append((comma, comma + 1, ""))
+        content = self.source
+        for start, end, replacement in sorted(edits, reverse=True):
+            content = content[:start] + replacement + content[end:]
+        return content
+
+    def _insert(self, opening: int, members: dict[str, Json5Member], name: str, value: dict[str, Any]) -> str:
+        position = opening + 1
+        suffix = self.source[position:]
+        linebreak = re.match(r"\r?\n[ \t]*", suffix)
+        padding = linebreak[0] if linebreak else " "
+        if linebreak and not members:
+            padding += "  "
+        entry = f'{padding}"{name}": {json.dumps(value)}'
+        delimiter = "," if members else " " if suffix.startswith("}") else ""
+        return self.source[:position] + entry + delimiter + suffix
 
 
 class InvalidOpenCodeConfig(ValueError):
@@ -317,7 +404,7 @@ def _write_private(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
             stream.write(content)
         os.replace(temp_name, path)
     finally:
@@ -483,7 +570,8 @@ def _agent_version(name: str) -> tuple[int, int, int] | None:
 
 def _load_config(name: str, path: Path) -> AgentConfig:
     try:
-        content = path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline="" if name == "opencode" else None) as stream:
+            content = stream.read()
     except FileNotFoundError:
         content = ""
     if name == "codex":
@@ -503,8 +591,10 @@ def _load_config(name: str, path: Path) -> AgentConfig:
         if not any(key in nested and not isinstance(nested[key], MutableMapping) for key in ("type", "enabled")):
             # OpenCode prefers the flat entry when both layouts define the same name.
             if "parallel" in servers:
-                return AgentConfig(name, path, data, servers, nested)
-            return AgentConfig(name, path, data, nested)
+                return OpenCodeConfig(name, path, data, servers, content, remove_nested_parallel="parallel" in nested)
+            return OpenCodeConfig(name, path, data, nested, content, nested=True)
+    if name == "opencode":
+        return OpenCodeConfig(name, path, data, servers, content)
     return AgentConfig(name, path, data, servers)
 
 
