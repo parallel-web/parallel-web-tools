@@ -30,11 +30,11 @@ MAX_KEY_NAME_LENGTH = 64
 MCP_URL = "https://mcp.parallel.ai/mcp"
 LOGIN_URL = f"{MCP_URL}?login"
 SIGN_IN = {
-    "codex": "codex mcp login parallel",
-    "claude": "claude mcp login parallel",
-    "antigravity": "open the agent's MCP manager and authenticate the parallel server",
-    "pi": "pi mcp login parallel",
-    "opencode": "opencode mcp auth parallel",
+    "codex": "Sign in with: codex mcp login parallel",
+    "claude": "Sign in with: claude mcp login parallel",
+    "antigravity": "To sign in, open Antigravity's MCP manager and select Authenticate for parallel.",
+    "pi": "Sign in with: pi mcp login parallel",
+    "opencode": "Sign in with: opencode mcp auth parallel",
 }
 DESKTOP_SIGN_IN = {
     "codex-desktop": "in Codex, open Settings → MCP servers and select Authenticate for parallel",
@@ -76,10 +76,6 @@ class AgentConfig:
         _write_private(self.path, content)
 
 
-class CredentialStoreError(ValueError):
-    """A credential store error safe to show without revealing credential data."""
-
-
 @dataclass(frozen=True)
 class CredentialStore:
     agent: str
@@ -90,16 +86,12 @@ class CredentialStore:
 
     def read(self) -> tuple[dict[str, Any], dict[str, Any]]:
         data = self._file_data()
-        if not isinstance(data, dict):
-            raise CredentialStoreError("credential store JSON is not an object")
         if self.section and data and CLAUDE_CREDENTIAL_FIELDS.isdisjoint(data):
-            raise CredentialStoreError("credential store is not a recognized Claude credential document")
+            raise ValueError("Unrecognized Claude credential document")
         entries = data.setdefault(self.section, {}) if self.section else data
         if not isinstance(entries, dict) or any(
             not isinstance(entry, dict) or (entry and self.fields.isdisjoint(entry)) for entry in entries.values()
         ):
-            if self.section == "mcpOAuth":
-                raise CredentialStoreError("Claude credential store contains an unrecognized mcpOAuth section")
             raise ValueError("Unrecognized credential store")
         if self.agent == "codex" and any(
             not all(isinstance(entry.get(field), str) for field in self.fields) for entry in entries.values()
@@ -140,7 +132,7 @@ class CredentialStore:
         data, entries = self.read()
         matching = self.matching_keys(entries)
         if matching and not force:
-            raise CredentialStoreError("Parallel credentials now exist (use --force to replace them)")
+            raise ValueError("Parallel credentials already exist")
         if self.agent == "codex":
             entry: dict[str, Any] = {
                 "server_name": "parallel",
@@ -164,7 +156,7 @@ class CredentialStore:
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     data = dict(pairs)
     if len(data) != len(pairs):
-        raise CredentialStoreError("credential store JSON contains duplicate keys")
+        raise ValueError("credential store JSON contains duplicate keys")
     return data
 
 
@@ -178,8 +170,6 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
         if name == "codex":
             mode = config.data.get("mcp_oauth_credentials_store", "auto")
             if mode != "file":
-                if sys.platform == "darwin" and mode in ("auto", "keyring"):
-                    raise CredentialStoreError("parallel-cli only installs credentials in Codex file mode")
                 return None
             return CredentialStore(
                 name,
@@ -188,7 +178,7 @@ def _credential_store(config: AgentConfig) -> CredentialStore | None:
                 frozenset({"server_name", "server_url", "client_id", "access_token"}),
             )
         if sys.platform == "darwin":
-            raise CredentialStoreError("parallel-cli leaves Claude's macOS Keychain untouched")
+            return None
         directory = _env_path("CLAUDE_CONFIG_DIR", home / ".claude")
         return CredentialStore(
             name,
@@ -419,8 +409,9 @@ def _control_token() -> str | None:
     return None
 
 
-def _sign_in(name: str, reason: str) -> None:
-    click.echo(f"{name}: {reason}. To sign in to Parallel, {SIGN_IN[name]}.", err=True)
+def _sign_in(name: str, *, automatic_setup_failed: bool = False) -> None:
+    reason = "Could not set up sign-in automatically. " if automatic_setup_failed else ""
+    click.echo(f"{name}: {reason}{SIGN_IN[name]}", err=True)
 
 
 def _desktop_sign_in(targets: list[str]) -> None:
@@ -435,20 +426,17 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
         try:
             store = _credential_store(config)
             if store is None:
-                _sign_in(config.name, "credential store cannot be written by parallel-cli")
+                _sign_in(config.name)
                 continue
             _, entries = store.read()
             if not store.writable():
                 raise PermissionError
             matching = store.matching_keys(entries)
-        except CredentialStoreError as exc:
-            _sign_in(config.name, str(exc))
-            continue
         except (OSError, ValueError):
-            _sign_in(config.name, "could not read a recognized credential store")
+            _sign_in(config.name, automatic_setup_failed=True)
             continue
         if matching and not force:
-            click.echo(f"{config.name}: kept existing Parallel MCP credentials (use --force to replace them).")
+            click.echo(f"{config.name}: kept existing Parallel MCP sign-in (use --force to replace it).")
             continue
         stores.append(store)
     if not stores:
@@ -468,17 +456,15 @@ def _seed_credentials(configs: list[AgentConfig], token: str, force: bool) -> No
             err=True,
         )
         for store in stores:
-            _sign_in(store.agent, "no key installed")
+            _sign_in(store.agent)
         return
     stored = False
     try:
         for store in stores:
             try:
                 store.write(key.secret, force)
-            except CredentialStoreError as exc:
-                _sign_in(store.agent, str(exc))
             except (OSError, ValueError):
-                _sign_in(store.agent, "could not safely update the credential store")
+                _sign_in(store.agent, automatic_setup_failed=True)
             else:
                 stored = True
     finally:

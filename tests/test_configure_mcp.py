@@ -225,6 +225,11 @@ def test_macos_keychain_stores_use_agent_oauth_without_minting(setup, monkeypatc
     assert result.exit_code == 0, result.output
     assert "codex mcp login parallel" in result.output
     assert "claude mcp login parallel" in result.output
+    assert "codex: Sign in with: codex mcp login parallel" in result.output.splitlines()
+    assert "claude: Sign in with: claude mcp login parallel" in result.output.splitlines()
+    assert not re.search(
+        r"keychain|keyring|credential store", result.output.replace(str(setup.home), "~"), re.IGNORECASE
+    )
     assert "fixture-old-key" not in result.output
     assert tomlkit.parse(codex_config.read_text()).get("mcp_oauth_credentials_store") == (mode or None)
     assert mcp.LOGIN_URL in codex_config.read_text()
@@ -272,6 +277,8 @@ def test_unrecognized_store_falls_back_and_is_preserved(setup, content):
     result = setup.run(main, ["configure-mcp", "claude", "--force"])
     assert result.exit_code == 0, result.output
     assert "claude mcp login parallel" in result.output
+    assert "claude: Could not set up sign-in automatically. Sign in with: claude mcp login parallel" in result.output
+    assert not re.search(r"keychain|keyring|credential store", result.output, re.IGNORECASE)
     assert store.read_text() == content
     assert mcp.LOGIN_URL in (setup.home / ".claude.json").read_text()
     setup.mint.assert_not_called()
@@ -394,6 +401,7 @@ def test_partial_store_failure_keeps_shared_key(setup, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "pi mcp login parallel" in result.output
+    assert "pi: Could not set up sign-in automatically. Sign in with: pi mcp login parallel" in result.output
     assert not (setup.home / ".pi/agent/mcp-auth.json").exists()
     assert "fixture-mcp-key" in (setup.home / ".local/share/opencode/mcp-auth.json").read_text()
     setup.delete.assert_not_called()
