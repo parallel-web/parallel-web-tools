@@ -37,6 +37,7 @@ from parallel_web_tools.core import (
     RESEARCH_PROCESSORS,
     MemoryInputError,
     MemoryKind,
+    MonitorQueryError,
     ReauthenticationRequired,
     cancel_findall_run,
     cancel_monitor,
@@ -3971,6 +3972,8 @@ def monitor_update(
             if webhook:
                 console.print(f"[dim]Webhook: {webhook}[/dim]")
 
+    except MonitorQueryError as e:
+        _handle_error(e, output_json=output_json, exit_code=EXIT_BAD_INPUT)
     except Exception as e:
         _handle_error(e, output_json=output_json)
 

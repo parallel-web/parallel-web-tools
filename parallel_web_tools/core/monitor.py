@@ -40,6 +40,10 @@ MONITOR_EVENT_TYPES: list[str] = [
 ]
 
 
+class MonitorQueryError(ValueError):
+    """Raised when a monitor query update is invalid."""
+
+
 def resolve_frequency(value: str) -> str:
     """Translate a friendly preset (e.g. "daily") to an SDK frequency string ("1d")."""
     return MONITOR_FREQUENCY_PRESETS.get(value, value)
@@ -212,6 +216,9 @@ def update_monitor(
     Returns:
         Dict representation of the updated Monitor.
     """
+    if query is not None and not query.strip():
+        raise MonitorQueryError("Query must not be empty.")
+
     client = create_client(api_key, source)
     kwargs: dict[str, Any] = {}
     if frequency is not None:
@@ -225,11 +232,9 @@ def update_monitor(
 
     settings: dict[str, Any] = {}
     if query is not None:
-        if not query.strip():
-            raise ValueError("Query must not be empty.")
         # The API validates the request type, but does not compare it to the stored type.
         if type not in (None, "event_stream") or client.monitor.retrieve(monitor_id).type != "event_stream":
-            raise ValueError("Query updates are only supported for event_stream monitors.")
+            raise MonitorQueryError("Query updates are only supported for event_stream monitors.")
         settings["query"] = query
     if advanced_settings is not None:
         settings["advanced_settings"] = advanced_settings

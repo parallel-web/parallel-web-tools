@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
-from parallel_web_tools.cli.commands import main
+from parallel_web_tools.cli.commands import EXIT_BAD_INPUT, main
 from parallel_web_tools.core.monitor import (
     MONITOR_EVENT_TYPES,
     MONITOR_FREQUENCY_PRESETS,
@@ -466,7 +466,7 @@ class TestMonitorUpdateCommand:
             main, ["monitor", "update", "mon_abc", "--query", "Track AI news", "--processor", "core", "--json"]
         )
 
-        assert result.exit_code != 0
+        assert result.exit_code == EXIT_BAD_INPUT
         assert "only supported for event_stream monitors" in json.loads(result.output)["error"]["message"]
         mock_client.monitor.retrieve.assert_called_once_with("mon_abc")
         mock_client.monitor.update.assert_not_called()
@@ -474,7 +474,7 @@ class TestMonitorUpdateCommand:
     def test_blank_query_rejected_with_other_flags(self, runner, mock_client):
         result = runner.invoke(main, ["monitor", "update", "mon_abc", "--query", "  ", "--frequency", "1h", "--json"])
 
-        assert result.exit_code != 0
+        assert result.exit_code == EXIT_BAD_INPUT
         assert "Query must not be empty" in json.loads(result.output)["error"]["message"]
         mock_client.monitor.retrieve.assert_not_called()
         mock_client.monitor.update.assert_not_called()
