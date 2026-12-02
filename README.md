@@ -203,6 +203,12 @@ parallel-cli enrich run \
     --enriched-columns '[{"name": "ceo", "description": "CEO name"}]'
 ```
 
+Add `--include-basis` to a CSV or JSON run to keep the Task API's per-field citations, reasoning, and confidence.
+It works with either CLI arguments or a YAML config, for example `parallel-cli enrich run config.yaml --include-basis`.
+The `_basis` column contains a JSON-encoded array in CSV and a native array in JSON. A successful result with no basis has an empty array.
+For a group started with `--no-wait`, use `parallel-cli enrich poll TASKGROUP_ID --include-basis --json` to include
+`_basis` alongside each successful output.
+
 ### 5. Deploy to Cloud Systems
 
 ```bash

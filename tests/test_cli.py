@@ -1,11 +1,16 @@
 """Tests for the CLI commands."""
 
+import csv
 import json
 import os
+from typing import Any
 from unittest import mock
 
+import httpx
 import pytest
+import yaml
 from click.testing import CliRunner
+from parallel import Parallel
 from parallel.types.decision_response import DecisionResponse
 
 from parallel_web_tools.cli.commands import (
@@ -2159,6 +2164,246 @@ class TestEnrichNoWait:
         result = runner.invoke(main, ["enrich", "run", "--help"])
         assert result.exit_code == 0
         assert "--no-wait" in result.output
+
+
+class TestEnrichBasis:
+    @pytest.fixture
+    def task_group(self):
+        basis = [
+            {
+                "field": "ceo",
+                "citations": [
+                    {
+                        "url": "https://example.com/leadership",
+                        "title": "Leadership",
+                        "excerpts": ['The company named "Alex Example" CEO.\nThis is the official announcement.'],
+                    }
+                ],
+                "reasoning": "Confirmed on the company website.",
+                "confidence": "high",
+            },
+            {"field": "ceo.0", "citations": [], "reasoning": "First result.", "confidence": None},
+        ]
+        companies = [
+            ({"company": "First"}, {"ceo": "Pat Example"}),
+            ({"company": "Second"}, {"ceo": "Alex Example"}),
+        ]
+        group_id = "tgrp_basis"
+        group_path = f"/v1/tasks/groups/{group_id}"
+        status = {
+            "taskgroup_id": group_id,
+            "status": {"is_active": False, "num_task_runs": 2, "task_run_status_counts": {"completed": 2}},
+        }
+        events = []
+        for i, (input_row, output_row) in enumerate(companies):
+            output: dict[str, Any] = {"type": "json", "content": output_row}
+            if i == 1:
+                output["basis"] = basis
+            event = {
+                "type": "task_run.state",
+                "run": {"run_id": f"trun_{i}", "status": "completed"},
+                "input": {"input": input_row},
+                "output": output,
+            }
+            events.append(f"event: task_run.state\ndata: {json.dumps(event)}\n\n")
+
+        def task_group_api(request):
+            if (request.method, request.url.path) in {("POST", "/v1/tasks/groups"), ("GET", group_path)}:
+                return httpx.Response(200, json=status)
+            if (request.method, request.url.path) == ("POST", f"{group_path}/runs"):
+                return httpx.Response(200, json={"run_ids": ["trun_0", "trun_1"]})
+            if (request.method, request.url.path) != ("GET", f"{group_path}/runs"):
+                pytest.fail(f"Unexpected Task Group request: {request.method} {request.url.path}")
+            expected_query = {"include_input": "true", "include_output": "true"}
+            if dict(request.url.params) != expected_query:
+                pytest.fail(f"Unexpected Task Group stream query: {request.url.params}")
+            return httpx.Response(200, text="".join(events), headers={"Content-Type": "text/event-stream"})
+
+        class TaskGroupHttpClient(httpx.Client):
+            def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+                response = task_group_api(request)
+                response.request = request
+                return response
+
+        with (
+            Parallel(api_key="test-key", http_client=TaskGroupHttpClient()) as client,
+            mock.patch("parallel_web_tools.core.batch.create_client", return_value=client),
+        ):
+            yield group_id, companies, [[], basis]
+
+    @pytest.mark.parametrize(
+        ("source_type", "use_config", "include_basis"),
+        [
+            ("csv", False, True),
+            ("csv", True, True),
+            ("json", False, True),
+            ("json", True, True),
+            ("csv", False, False),
+            ("json", False, False),
+        ],
+    )
+    def test_run_writes_basis(self, runner, tmp_path, task_group, source_type, use_config, include_basis):
+        _, companies, basis = task_group
+        source = tmp_path / f"source.{source_type}"
+        target = tmp_path / f"target.{source_type}"
+        report = tmp_path / "report.json"
+        if source_type == "csv":
+            source.write_text("company\nFirst\nSecond\n")
+        else:
+            source.write_text(json.dumps([row for row, _ in companies]))
+
+        config = {
+            "source": str(source),
+            "target": str(target),
+            "source_type": source_type,
+            "source_columns": [{"name": "company", "description": "Company name"}],
+            "enriched_columns": [{"name": "ceo", "description": "CEO name"}],
+        }
+        args = ["enrich", "run", "--json", "--output", str(report)]
+        if use_config:
+            config_file = tmp_path / "config.yaml"
+            config_file.write_text(yaml.safe_dump(config))
+            args.append(str(config_file))
+        else:
+            for key, value in config.items():
+                args.extend([f"--{key.replace('_', '-')}", json.dumps(value) if isinstance(value, list) else value])
+        if include_basis:
+            args.append("--include-basis")
+
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.stdout)
+        assert json.loads(report.read_text()) == rows
+        assert len(rows) == len(companies)
+
+        if source_type == "csv":
+            with target.open(newline="") as file:
+                target_rows = list(csv.DictReader(file))
+            if include_basis:
+                for row in target_rows:
+                    row["_basis"] = json.loads(row["_basis"])
+        else:
+            target_rows = json.loads(target.read_text())
+        assert target_rows == rows
+
+        for i, (input_row, output_row) in enumerate(companies):
+            row = rows[i]
+            assert row.pop("batch_id")
+            assert row.pop("insertion_timestamp")
+            expected = {**input_row, **output_row}
+            if include_basis:
+                expected["_basis"] = basis[i]
+            assert row == expected
+
+    def test_run_reads_large_basis_from_csv(self, runner, tmp_path):
+        target = tmp_path / "target.csv"
+        basis = [
+            {
+                "field": f"executives.{index}",
+                "citations": [{"url": f"https://example.com/team/{index}", "excerpts": ["Example excerpt " * 60]}],
+                "reasoning": "Confirmed on the company website.",
+                "confidence": "high",
+            }
+            for index in range(140)
+        ]
+        payload = json.dumps(basis)
+        assert len(payload) > csv.field_size_limit()
+        with target.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["company", "_basis"])
+            writer.writerow(["Example", payload])
+
+        with mock.patch("parallel_web_tools.cli.commands.run_enrichment_from_dict", return_value=None):
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--data",
+                    '[{"company": "Example"}]',
+                    "--target",
+                    str(target),
+                    "--enriched-columns",
+                    '[{"name": "executives", "description": "Team"}]',
+                    "--include-basis",
+                    "--json",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == [{"company": "Example", "_basis": basis}]
+
+    def test_missing_yaml_keeps_config_file_error(self, runner, tmp_path):
+        config = tmp_path / "missing.yaml"
+        result = runner.invoke(main, ["enrich", "run", str(config), "--json"])
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert json.loads(result.stdout) == {
+            "error": {"message": f"Config file not found: {config}", "type": "FileNotFoundError"},
+        }
+
+    @pytest.mark.parametrize("wait_options", [[], ["--no-wait"]])
+    def test_unsupported_source_is_rejected_before_intent_suggestion(self, runner, wait_options):
+        with mock.patch("parallel_web_tools.cli.commands.suggest_from_intent") as suggest:
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--source-type",
+                    "bigquery",
+                    "--source",
+                    "dataset.inputs",
+                    "--target",
+                    "dataset.outputs",
+                    "--source-columns",
+                    '[{"name": "company", "description": "Name"}]',
+                    "--intent",
+                    "Find the executive team",
+                    "--include-basis",
+                    "--json",
+                    *wait_options,
+                ],
+            )
+        suggest.assert_not_called()
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "only supported for CSV and JSON enrichment" in json.loads(result.stdout)["error"]["message"]
+
+    @pytest.mark.parametrize("wait_options", [[], ["--no-wait"]])
+    def test_unsupported_yaml_source_is_reported_as_invalid_input(self, runner, tmp_path, wait_options):
+        config = tmp_path / "config.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    "source_type": "BIGQUERY",
+                    "source": "dataset.inputs",
+                    "target": "dataset.outputs",
+                    "source_columns": [{"name": "company", "description": "Name"}],
+                    "enriched_columns": [{"name": "ceo", "description": "CEO name"}],
+                }
+            )
+        )
+
+        result = runner.invoke(main, ["enrich", "run", str(config), "--include-basis", "--json", *wait_options])
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "only supported for CSV and JSON enrichment" in json.loads(result.stdout)["error"]["message"]
+
+    @pytest.mark.parametrize("output_mode", ["stdout", "file", "legacy"])
+    def test_poll_recovers_basis_from_existing_group(self, runner, tmp_path, task_group, output_mode):
+        group_id, companies, basis = task_group
+        report = tmp_path / "report.json"
+        args = ["enrich", "poll", group_id]
+        args.extend(["--output", str(report)] if output_mode == "file" else ["--json"])
+        if output_mode != "legacy":
+            args.append("--include-basis")
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+
+        expected = [{"input": input_row, "output": output_row} for input_row, output_row in companies]
+        if output_mode != "legacy":
+            for row, row_basis in zip(expected, basis, strict=True):
+                row["_basis"] = row_basis
+        payload = report.read_text() if output_mode == "file" else result.stdout
+        assert json.loads(payload) == expected
 
 
 class TestEnrichStatusCommand:
