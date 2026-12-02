@@ -1330,13 +1330,26 @@ class TestImagesSearch:
             ["--query", ""],
             ["--query", " ", "--query", ""],
             ["--query", "bridge", "--mode", "turbo"],
+            ["--query", "x" * 201],
+            ["--query", "first", "--query", "second", "--query", "third", "--query", "x" * 201],
+            ["--query", "bridge", "--objective", "x" * 5001],
+            ["--query", "bridge\udcff"],
+            ["--query", "bridge", "--objective", "sunset\udcff"],
         ],
     )
-    def test_rejects_invalid_input_before_request(self, runner, mock_cli_client, args):
-        result = runner.invoke(main, ["images", "search", *args])
+    def test_rejects_invalid_input_before_auth(self, runner, args):
+        with mock.patch("parallel_web_tools.core.auth.get_client") as get_client:
+            result = runner.invoke(main, ["images", "search", *args])
 
-        assert result.exit_code == EXIT_BAD_INPUT
-        mock_cli_client.post.assert_not_called()
+        assert result.exit_code == EXIT_BAD_INPUT, result.output
+        get_client.assert_not_called()
+
+    def test_accepts_input_at_length_limits(self, runner, mock_cli_client, response):
+        query, objective = "é" * 200, "é" * 5000
+        result = runner.invoke(main, ["images", "search", "--query", query, "--objective", objective, "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_cli_client.post.call_args.kwargs["body"] == {"search_queries": [query], "objective": objective}
 
     def test_uses_standard_json_api_error(self, runner, mock_cli_client):
         mock_cli_client.post.side_effect = RuntimeError("Image search unavailable")

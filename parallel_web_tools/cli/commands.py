@@ -1344,14 +1344,28 @@ def images():
 
 
 @images.command(name="search")
-@click.option("--query", multiple=True, required=True, help="Keyword query (repeatable, first 3 queries are used)")
-@click.option("--objective", help="Natural-language description of the images you want")
+@click.option(
+    "--query",
+    multiple=True,
+    required=True,
+    help="Keyword query, up to 200 characters (repeatable, first 3 non-empty queries are used)",
+)
+@click.option("--objective", help="Natural-language description of the images you want, up to 5000 characters")
 @click.option("--mode", type=click.Choice(["fast", "advanced"]), help="Search mode (API default: advanced)")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
 def images_search(query: tuple[str, ...], objective: str | None, mode: str | None, output_json: bool):
     """Search the web for images."""
     if not any(value.strip() for value in query):
         raise click.UsageError("Provide at least one non-empty --query option.")
+    if any(len(value) > 200 for value in query):
+        raise click.UsageError("Each --query must be 200 characters or fewer.")
+    if objective is not None and len(objective) > 5000:
+        raise click.UsageError(f"--objective must be 5000 characters or fewer (got {len(objective)}).")
+    try:
+        for value in (*query, objective or ""):
+            value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise click.UsageError("Queries and the objective must be valid UTF-8.") from exc
 
     body: dict[str, Any] = {"search_queries": list(query)}
     if objective is not None:
