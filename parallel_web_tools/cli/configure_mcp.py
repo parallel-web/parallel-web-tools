@@ -60,6 +60,7 @@ class AgentConfig:
     path: Path
     data: MutableMapping[str, Any]
     servers: MutableMapping[str, Any]
+    alternate_servers: MutableMapping[str, Any] | None = None
 
     def write(self, url: str) -> None:
         entry: dict[str, Any] = {"url": url}
@@ -71,9 +72,27 @@ class AgentConfig:
             entry["type"] = "remote"
             if url != LOGIN_URL:
                 entry["oauth"] = False
+        self._clear_alternate()
         self.servers["parallel"] = entry
+        self._save()
+
+    def remove_parallel(self) -> None:
+        self._clear_alternate()
+        del self.servers["parallel"]
+        self._save()
+
+    def _clear_alternate(self) -> None:
+        if self.alternate_servers is not None:
+            self.alternate_servers.pop("parallel", None)
+
+    def _save(self) -> None:
         content = tomlkit.dumps(self.data) if self.name == "codex" else json.dumps(self.data, indent=2) + "\n"
         _write_private(self.path, content)
+
+
+class InvalidOpenCodeConfig(ValueError):
+    def __init__(self, path: Path):
+        self.path = path
 
 
 @dataclass(frozen=True)
@@ -116,6 +135,12 @@ class CredentialStore:
 
     def matching_keys(self, entries: dict[str, Any]) -> list[str]:
         if self.agent != "codex":
+            if (
+                self.agent == "opencode"
+                and self.entry_key in entries
+                and entries[self.entry_key].get("serverUrl") != LOGIN_URL
+            ):
+                raise ValueError("OpenCode credentials belong to another server URL")
             return [self.entry_key] if self.entry_key in entries else []
         matches = [
             key
@@ -225,7 +250,7 @@ def _env_path(name: str, default: Path) -> Path:
     return Path(value).expanduser() if value else default
 
 
-def _paths() -> dict[str, Path]:
+def _paths(opencode: Path) -> dict[str, Path]:
     home = Path.home()
     claude_dir = _env_path("CLAUDE_CONFIG_DIR", home)
     codex = _env_path("CODEX_HOME", home / ".codex") / "config.toml"
@@ -234,19 +259,36 @@ def _paths() -> dict[str, Path]:
     legacy_antigravity = home / ".gemini" / "antigravity" / "mcp_config.json"
     if not antigravity.exists() and legacy_antigravity.exists():
         antigravity = legacy_antigravity
-    opencode_dir = _env_path("OPENCODE_CONFIG_DIR", _env_path("XDG_CONFIG_HOME", home / ".config") / "opencode")
-    opencode = opencode_dir / "opencode.json"
-    if (opencode_dir / "opencode.jsonc").exists():
-        opencode = opencode_dir / "opencode.jsonc"
     return {
         "codex": codex,
         "claude": claude_dir / ".claude.json",
         "antigravity": antigravity,
         "pi": _env_path("PI_CODING_AGENT_DIR", home / ".pi" / "agent") / "mcp.json",
-        "opencode": _env_path("OPENCODE_CONFIG", opencode),
+        "opencode": opencode,
         "codex-desktop": codex,
         "antigravity-desktop": antigravity_desktop,
     }
+
+
+def _opencode_paths() -> tuple[Path, list[Path]]:
+    home = Path.home()
+    global_dir = _env_path("XDG_CONFIG_HOME", home / ".config") / "opencode"
+    global_files = [global_dir / filename for filename in ("config.json", "opencode.json", "opencode.jsonc")]
+    default = next((path for path in reversed(global_files) if path.is_file()), global_dir / "opencode.json")
+    candidates = list(global_files)
+    custom = os.environ.get("OPENCODE_CONFIG")
+    if custom:
+        default = Path(custom).expanduser()
+        candidates.append(default)
+    candidates.extend(home / ".opencode" / name for name in ("opencode.json", "opencode.jsonc"))
+    config_dir = os.environ.get("OPENCODE_CONFIG_DIR")
+    if config_dir:
+        directory = Path(config_dir).expanduser()
+        overrides = [directory / name for name in ("opencode.json", "opencode.jsonc")]
+        candidates.extend(overrides)
+        if not custom:
+            default = next((path for path in reversed(overrides) if path.is_file()), overrides[0])
+    return default, [path for path in candidates if path.exists()]
 
 
 def _claude_desktop_config() -> Path | None:
@@ -360,7 +402,7 @@ def _agent_version(name: str) -> tuple[int, int, int] | None:
     return None
 
 
-def _load_config(name: str, path: Path) -> AgentConfig:
+def _load_config(name: str, path: Path, *, nested_opencode: bool = False) -> AgentConfig:
     try:
         content = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -377,11 +419,38 @@ def _load_config(name: str, path: Path) -> AgentConfig:
         raise ValueError("Expected an object")
     parent_key = {"codex": "mcp_servers", "opencode": "mcp"}.get(name, "mcpServers")
     servers = _mapping(data, parent_key)
-    if name == "opencode":
-        version = _agent_version(name)
-        if version is None or version >= (1, 19, 6):
+    if name == "opencode" and nested_opencode:
+        nested = _mapping(servers, "servers") if "servers" in servers else None
+        if nested is not None and not any(
+            key in nested and not isinstance(nested[key], MutableMapping) for key in ("type", "enabled")
+        ):
+            # OpenCode prefers the flat entry when both layouts define the same name.
+            if "parallel" in servers:
+                return AgentConfig(name, path, data, servers, nested)
+            return AgentConfig(name, path, data, nested)
+        if "parallel" not in servers and "servers" not in servers:
             servers = _mapping(servers, "servers")
     return AgentConfig(name, path, data, servers)
+
+
+def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list[AgentConfig]]:
+    version = _agent_version("opencode")
+    nested = version is None or version >= (1, 19, 6)
+    # Keep the last precedence position when multiple paths refer to the same file.
+    paths = list(dict.fromkeys(path.resolve() for path in reversed(layers)))
+    default = default.resolve()
+    if default not in paths:
+        paths.append(default)
+    configs = []
+    for path in reversed(paths):
+        try:
+            configs.append(_load_config("opencode", path, nested_opencode=nested))
+        except (OSError, ValueError) as exc:
+            raise InvalidOpenCodeConfig(path) from exc
+    existing = [config for config in configs if "parallel" in config.servers]
+    if existing:
+        return existing[-1], existing[:-1]
+    return next(config for config in configs if config.path == default), []
 
 
 def _mapping(parent: MutableMapping[str, Any], key: str) -> MutableMapping[str, Any]:
@@ -489,7 +558,8 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
     """Set up the Parallel MCP in coding agents and desktop apps."""
     if all_agents == bool(agents):
         raise click.UsageError("Specify one or more agents or --all, but not both.")
-    paths = _paths()
+    opencode_path, opencode_layers = _opencode_paths()
+    paths = _paths(opencode_path)
     names = _detected_targets(paths) if all_agents else list(dict.fromkeys(agents))
     if not names:
         click.echo("No supported coding agents detected.")
@@ -514,8 +584,13 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             failed |= not all_agents
             continue
         try:
-            config = _load_config(name, path)
-        except (OSError, ValueError, TOMLKitError):
+            if name == "opencode":
+                config, shadowed = _load_opencode(path, opencode_layers)
+            else:
+                config, shadowed = _load_config(name, path), []
+        except (OSError, ValueError, TOMLKitError) as exc:
+            if isinstance(exc, InvalidOpenCodeConfig):
+                path = exc.path
             click.echo(f"{label}: could not read a valid configuration at {path}.", err=True)
             failed = True
             continue
@@ -525,18 +600,24 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             if isinstance(entry, MutableMapping) and LOGIN_URL in (entry.get("url"), entry.get("serverUrl")):
                 _desktop_sign_in(targets)
         else:
-            pending.append((config, targets))
+            pending.append((config, targets, shadowed))
     if pending:
-        token = _control_token() if any(config.name in targets for config, targets in pending) else None
+        token = _control_token() if any(config.name in targets for config, targets, _ in pending) else None
         configured = []
-        for config, targets in pending:
+        for config, targets, shadowed in pending:
             label = ", ".join(targets)
             cli = config.name in targets
             url = LOGIN_URL if token or not cli else MCP_URL
             try:
+                # OpenCode deep-merges settings. Remove old headers and OAuth
+                # settings from lower layers before installing the replacement.
+                for old in shadowed:
+                    path = old.path
+                    old.remove_parallel()
+                path = config.path
                 config.write(url)
             except (OSError, ValueError, TOMLKitError):
-                click.echo(f"{label}: could not write configuration at {config.path}.", err=True)
+                click.echo(f"{label}: could not write configuration at {path}.", err=True)
                 failed = True
             else:
                 click.echo(f"{label}: configured Parallel MCP in {config.path}.")

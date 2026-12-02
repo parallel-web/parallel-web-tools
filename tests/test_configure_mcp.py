@@ -585,3 +585,85 @@ def test_legacy_opencode_config_preserves_other_entries(setup, monkeypatch):
     servers = json.loads(path.read_text())["mcp"]
     assert servers["other"] == {"type": "remote", "url": "https://example.com"}
     assert servers["parallel"] == {"url": mcp.MCP_URL, "type": "remote", "oauth": False}
+
+
+def test_opencode_preserves_existing_parallel_in_lower_priority_config(setup):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    lower = directory / "opencode.json"
+    upper = directory / "opencode.jsonc"
+    existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
+    lower.write_text(json.dumps({"mcp": {"parallel": existing}}))
+    upper.write_text('{"autoupdate": false}')
+    before = (lower.read_bytes(), upper.read_bytes())
+
+    result = setup.run(main, ["configure-mcp", "opencode"])
+
+    assert result.exit_code == 0, result.output
+    assert "already configured" in result.output
+    assert (lower.read_bytes(), upper.read_bytes()) == before
+    setup.control.assert_not_called()
+
+
+def test_opencode_force_replaces_parallel_across_config_layers(setup, monkeypatch):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    lower = directory / "config.json"
+    upper = directory / "opencode.jsonc"
+    custom = setup.home / "custom.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(custom))
+    existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
+    other = {"type": "local", "command": ["example"]}
+    lower.write_text(json.dumps({"mcp": {"parallel": existing, "other": other}}))
+    upper.write_text(json.dumps({"mcp": {"servers": {"parallel": existing, "another": other}}}))
+    custom.write_text(json.dumps({"mcp": {"parallel": existing, "servers": {"parallel": existing}}}))
+
+    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "configured Parallel MCP" in result.output
+    assert json.loads(lower.read_text())["mcp"] == {"other": other}
+    assert json.loads(upper.read_text())["mcp"] == {"servers": {"another": other}}
+    data = json.loads(custom.read_text())["mcp"]
+    assert data["parallel"] == {"type": "remote", "url": mcp.MCP_URL, "oauth": False}
+    assert "parallel" not in data["servers"]
+
+
+@pytest.mark.parametrize("failure", ["read", "write"])
+def test_opencode_force_stops_before_replacing_url_if_a_lower_layer_cannot_be_updated(setup, monkeypatch, failure):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    lower = directory / "config.json"
+    upper = directory / "opencode.jsonc"
+    existing = {"type": "remote", "url": "https://example.invalid/mcp", "headers": {"X-Fixture": "dummy-only"}}
+    lower.write_text(json.dumps({"mcp": {"parallel": existing}}) if failure == "write" else '{"mcp": false}')
+    upper.write_text(json.dumps({"mcp": {"servers": {"parallel": existing}}}))
+    before = (lower.read_bytes(), upper.read_bytes())
+    if failure == "write":
+        monkeypatch.setattr(mcp, "_write_private", Mock(side_effect=PermissionError))
+
+    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+
+    assert result.exit_code == 1
+    assert f"at {lower.resolve()}." in result.output
+    assert (lower.read_bytes(), upper.read_bytes()) == before
+    setup.mint.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [[], ["--force"]])
+def test_opencode_preserves_credentials_for_another_server_url(setup, options):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    store = setup.home / ".local/share/opencode/mcp-auth.json"
+    store.parent.mkdir(parents=True)
+    other = {"tokens": {"accessToken": "unrelated-key"}, "serverUrl": "https://other.example.invalid/mcp"}
+    store.write_text(json.dumps({"parallel": other}))
+    before = store.read_bytes()
+
+    result = setup.run(main, ["configure-mcp", "opencode", *options])
+
+    assert result.exit_code == 0, result.output
+    assert "opencode mcp auth parallel" in result.output
+    assert "unrelated-key" not in result.output
+    assert store.read_bytes() == before
+    setup.mint.assert_not_called()
