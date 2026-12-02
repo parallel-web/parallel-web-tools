@@ -29,7 +29,7 @@ MONITOR_FREQUENCY_PRESETS: dict[str, str] = {
 }
 
 MONITOR_TYPES: tuple[str, ...] = ("event_stream", "snapshot")
-MONITOR_PROCESSORS: tuple[str, ...] = ("lite", "base")
+MONITOR_PROCESSORS: tuple[str, ...] = ("lite", "base", "core")
 MONITOR_STATUSES: tuple[str, ...] = ("active", "cancelled")
 
 # Webhook event types accepted by the API.
@@ -91,7 +91,7 @@ def create_monitor(
         output_schema: Optional JSON schema for structured output (event_stream only).
         include_backfill: For event_stream monitors, include a sample of historical
             events on the first run.
-        processor: ``lite`` (default, fast/cheap) or ``base`` (more thorough).
+        processor: ``lite`` (default), ``base`` (more thorough), or ``core`` (most thorough).
         api_key: Optional API key override.
         source: Client source identifier for User-Agent.
         memory_scope_key: Optional key identifying the memory scope to use.
@@ -189,22 +189,23 @@ def update_monitor(
     type: str | None = None,
     webhook: str | None = None,
     advanced_settings: dict[str, Any] | None = None,
+    processor: str | None = None,
+    query: str | None = None,
     api_key: str | None = None,
     source: ClientSource = "python",
 ) -> dict[str, Any]:
     """Update an existing monitor.
 
-    Only ``frequency``, ``metadata``, ``webhook``, and (event_stream-only)
-    ``advanced_settings`` can be modified after creation. Query / task_run_id
-    are immutable — create a new monitor to change them.
-
     Args:
         monitor_id: The monitor to update.
         frequency: New frequency (e.g. ``"6h"``, ``"1w"``); aliases accepted.
         metadata: Replacement metadata dict.
-        type: Required when ``advanced_settings`` is provided; must be ``event_stream``.
+        type: Defaults to ``event_stream`` when updating query or advanced settings.
         webhook: Replacement webhook URL.
         advanced_settings: Advanced configuration overrides for event_stream monitors.
+        processor: Processor to use for subsequent runs (``lite``, ``base``, or ``core``).
+        query: Updated event_stream query. Use for small edits because change detection
+            still compares against earlier results.
         api_key: Optional API key override.
         source: Client source identifier for User-Agent.
 
@@ -219,8 +220,21 @@ def update_monitor(
         kwargs["metadata"] = metadata
     if webhook is not None:
         kwargs["webhook"] = _build_webhook(webhook)
+    if processor is not None:
+        kwargs["processor"] = processor
+
+    settings: dict[str, Any] = {}
+    if query is not None:
+        if not query.strip():
+            raise ValueError("Query must not be empty.")
+        # The API validates the request type, but does not compare it to the stored type.
+        if type not in (None, "event_stream") or client.monitor.retrieve(monitor_id).type != "event_stream":
+            raise ValueError("Query updates are only supported for event_stream monitors.")
+        settings["query"] = query
     if advanced_settings is not None:
-        kwargs["settings"] = {"advanced_settings": advanced_settings}
+        settings["advanced_settings"] = advanced_settings
+    if settings:
+        kwargs["settings"] = settings
         if type is None:
             type = "event_stream"
     if type is not None:
