@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 if sys.platform != "win32":
     import pwd
@@ -40,14 +41,21 @@ from parallel_web_tools.core.service_types import CreateOAuthCredentialResponse
 AGENTS = ("codex", "claude", "antigravity", "pi", "opencode")
 DESKTOP_TARGETS = ("claude-desktop", "codex-desktop", "antigravity-desktop")
 SHARED_CONFIG = {"codex-desktop": "codex", "antigravity-desktop": "antigravity"}
+AGENT_LABELS = dict(
+    zip(
+        (*AGENTS, *DESKTOP_TARGETS),
+        ("Codex", "Claude Code", "Antigravity CLI", "Pi", "OpenCode", "Claude Desktop", "Codex app", "Antigravity app"),
+        strict=True,
+    )
+)
 MCP_URL = "https://mcp.parallel.ai/mcp"
 LOGIN_URL = f"{MCP_URL}?login"
 SIGN_IN = {
-    "codex": "Sign in with: codex mcp login parallel",
-    "claude": "Sign in with: claude mcp login parallel",
-    "antigravity": "To sign in, open Antigravity's MCP manager (/mcp in agy) and select Authenticate for parallel.",
-    "pi": "Sign in with: pi mcp login parallel",
-    "opencode": "Sign in with: opencode mcp auth parallel",
+    "codex": "codex mcp login parallel",
+    "claude": "claude mcp login parallel",
+    "antigravity": "open /mcp in agy and select Authenticate for parallel",
+    "pi": "pi mcp login parallel",
+    "opencode": "opencode mcp auth parallel",
 }
 DESKTOP_SIGN_IN = {
     "codex-desktop": "in Codex, open Settings → MCP servers and select Authenticate for parallel",
@@ -481,6 +489,68 @@ def _credential_store(config: AgentConfig, pi_version: tuple[int, int, int] | No
     )
 
 
+def _write_opencode_v2(binary: str, oauth: AgentOAuth) -> None:
+    integration = "mcp_" + hashlib.sha1(f"parallel\0{LOGIN_URL}".encode(), usedforsecurity=False).hexdigest()[:16]
+    credential_id = f"cred_{uuid4().hex}"
+    issuer = oauth.token_endpoint.removesuffix("/token")
+    document = [
+        {
+            "id": credential_id,
+            "integrationID": integration,
+            "label": "Parallel",
+            "active": True,
+            "value": {
+                "type": "oauth",
+                "methodID": integration,
+                "access": oauth.tokens.access_token,
+                "refresh": oauth.tokens.refresh_token,
+                "expires": oauth.expires_at * 1000,
+                "metadata": {
+                    "serverUrl": LOGIN_URL,
+                    "tokenType": oauth.tokens.token_type,
+                    "issuer": issuer,
+                    "scope": oauth.scope,
+                    "client": {"client_id": oauth.client_id, "token_endpoint_auth_method": "none"},
+                    "discovery": {"authorizationServer": issuer, "resource": LOGIN_URL},
+                },
+            },
+        }
+    ]
+    env = {key: value for key, value in os.environ.items() if key != "PARALLEL_API_KEY"}
+    imported = subprocess.run(
+        [binary, "auth", "import"],
+        input=json.dumps(document),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        env=env,
+    )
+    if "Imported 1 credential" not in imported.stderr:
+        raise ValueError("OpenCode did not import the OAuth credential")
+
+    def api(method: str, path: str) -> None:
+        subprocess.run(
+            [binary, "api", method, path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env=env,
+        )
+
+    path = f"/api/credential/{credential_id}"
+    try:
+        api("POST", f"{path}/activate")
+    except (OSError, subprocess.SubprocessError):
+        try:
+            api("DELETE", path)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise
+
+
 def _write_private(path: Path, content: str) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -643,7 +713,7 @@ def _agent_version(name: str) -> tuple[int, int, int] | None:
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        version = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", result.stdout)
+        version = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", result.stdout)
         if version:
             major, minor, patch = map(int, version.groups())
             return major, minor, patch
@@ -736,37 +806,33 @@ def _control_token() -> str | None:
     return None
 
 
-def _sign_in(name: str, *, automatic_setup_failed: bool = False) -> None:
+def _sign_in(name: str, *, automatic_setup_failed: bool = False) -> str:
     reason = "Could not set up sign-in automatically. " if automatic_setup_failed else ""
-    click.echo(f"{name}: {reason}{SIGN_IN[name]}", err=True)
+    return f"{reason}→ sign in: {SIGN_IN[name]}"
 
 
-def _desktop_sign_in(targets: list[str]) -> None:
-    for name in targets:
-        if name in DESKTOP_SIGN_IN:
-            click.echo(f"{name}: If sign-in is needed, {DESKTOP_SIGN_IN[name]}.")
-
-
-def _seed_credentials(
-    configs: list[AgentConfig], token: str, force: bool, pi_version: tuple[int, int, int] | None
-) -> None:
-    for config in configs:
-        try:
+def _seed_credentials(config: AgentConfig, token: str, force: bool, pi_version: tuple[int, int, int] | None) -> str:
+    name = config.name
+    try:
+        version = _agent_version(name) if name == "opencode" else None
+        if version and version[0] != 1:
+            binary = shutil.which(name) if version[0] == 2 else None
+            if not binary:
+                return _sign_in(name)
+            write = partial(_write_opencode_v2, binary)
+        else:
             store = _credential_store(config, pi_version)
             if store is None:
-                _sign_in(config.name)
-                continue
+                return _sign_in(name)
             write = store.prepare_write(force)
-        except (OSError, ValueError):
-            _sign_in(config.name, automatic_setup_failed=True)
-            continue
-        if write is None:
-            click.echo(f"{config.name}: kept existing Parallel MCP sign-in (use --force to replace it).")
-            continue
-        _set_up_agent_oauth(config.name, token, write)
+    except (OSError, ValueError):
+        return _sign_in(name, automatic_setup_failed=True)
+    if write is None:
+        return "kept existing sign-in"
+    return _set_up_agent_oauth(name, token, write)
 
 
-def _set_up_agent_oauth(name: str, token: str, write: Callable[[AgentOAuth], None]) -> None:
+def _set_up_agent_oauth(name: str, token: str, write: Callable[[AgentOAuth], None]) -> str:
     created: CreateOAuthCredentialResponse | None = None
     stored = False
     try:
@@ -786,10 +852,11 @@ def _set_up_agent_oauth(name: str, token: str, write: Callable[[AgentOAuth], Non
             )
         )
         stored = True
+        return "signed in"
     except Exception as exc:
         if isinstance(exc, ServiceApiError) and exc.safe_reason:
             click.echo(f"{name}: Could not create a Parallel OAuth credential ({exc.safe_reason}).", err=True)
-        _sign_in(name, automatic_setup_failed=True)
+        return _sign_in(name, automatic_setup_failed=True)
     finally:
         if created is not None and not stored:
             try:
@@ -805,19 +872,25 @@ def _set_up_agent_oauth(name: str, token: str, write: Callable[[AgentOAuth], Non
 @click.argument("agents", nargs=-1, type=click.Choice((*AGENTS, *DESKTOP_TARGETS)))
 @click.option("--all", "all_agents", is_flag=True, help="Configure all detected agents.")
 @click.option("--force", is_flag=True, help="Replace existing Parallel MCP entries.")
-def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> None:
+@click.option("--verbose", is_flag=True, help="Show configuration paths.")
+def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool, verbose: bool) -> None:
     """Set up the Parallel MCP in coding agents and desktop apps."""
     if all_agents == bool(agents):
         raise click.UsageError("Specify one or more agents or --all, but not both.")
     opencode_path, opencode_layers = _opencode_paths()
     paths = _paths(opencode_path)
     names = _detected_targets(paths) if all_agents else list(dict.fromkeys(agents))
-    if not names:
-        click.echo("No supported coding agents detected.")
-        return
+    added: dict[str, str] = {}
+    existing: dict[str, str] = {}
+    missing = {name: "" for name in (*AGENTS, *DESKTOP_TARGETS) if all_agents and name not in names}
+    skipped: dict[str, str] = {}
+
+    def location(path: Path) -> str:
+        return f" ({path})" if verbose else ""
+
     if "claude-desktop" in names:
-        click.echo(
-            "claude-desktop: In Claude, open Customize → Connectors → + Add → Add custom connector. "
+        skipped["claude-desktop"] = (
+            "Manual setup: Customize → Connectors → + Add → Add custom connector. "
             f"Name it Parallel, enter {LOGIN_URL}, choose Sign in now, and finish in your browser. "
             "On Team or Enterprise, ask an owner to add it in Organization settings → Connectors."
         )
@@ -830,15 +903,13 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
     failed = False
     pi_version = _agent_version("pi") if "pi" in names else None
     for (name, path), targets in groups.items():
-        label = ", ".join(targets)
         if name == "pi" and pi_version is not None and pi_version < (0, 99, 0):
-            click.echo("pi: Update to Pi 0.99.0 or later to configure Parallel MCP.", err=True)
+            skipped.update(dict.fromkeys(targets, "Update to Pi 0.99.0 or later to configure Parallel MCP."))
             failed |= not all_agents
             continue
         if name == "opencode" and os.environ.get("OPENCODE_CONFIG_CONTENT"):
-            click.echo(
-                "opencode: Edit the inline config directly, or unset OPENCODE_CONFIG_CONTENT and retry.",
-                err=True,
+            skipped.update(
+                dict.fromkeys(targets, "Edit the inline config directly, or unset OPENCODE_CONFIG_CONTENT and retry.")
             )
             failed = True
             continue
@@ -851,56 +922,67 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             if isinstance(exc, InvalidOpenCodeConfig):
                 path = exc.path
             if isinstance(exc, InvalidOpenCodeConfig) and exc.substituted_key:
-                click.echo(
-                    f"{label}: found a substituted configuration or MCP server name in {path}. "
-                    "Edit the OpenCode config directly, or replace the substituted name with a literal name and retry.",
-                    err=True,
+                reason = (
+                    f"Found a substituted configuration or MCP server name{location(path)}. "
+                    "Edit the OpenCode config directly, or replace the substituted name with a literal name and retry."
                 )
             else:
-                click.echo(f"{label}: could not read a valid configuration at {path}.", err=True)
+                reason = f"could not read a valid configuration{location(path)}."
+            skipped.update(dict.fromkeys(targets, reason))
             failed = True
             continue
         if "parallel" in config.servers and not force:
-            click.echo(f"{label}: Parallel MCP already configured (use --force to replace it).")
             entry = config.servers["parallel"]
-            if isinstance(entry, MutableMapping) and LOGIN_URL in (entry.get("url"), entry.get("serverUrl")):
-                _desktop_sign_in(targets)
-        elif shadowed:
-            files = ", ".join(str(file) for file in [*shadowed, config.path])
-            click.echo(
-                f"{label}: Parallel MCP is defined in multiple files ({files}). "
-                "Keep the Parallel entry in one file, then retry with --force.",
-                err=True,
+            authenticated = isinstance(entry, MutableMapping) and LOGIN_URL in (
+                entry.get("url"),
+                entry.get("serverUrl"),
             )
+            for target in targets:
+                sign_in = f"→ sign in: {DESKTOP_SIGN_IN[target]}" if authenticated and target in DESKTOP_SIGN_IN else ""
+                existing[target] = f"{sign_in}{location(config.path)}".strip()
+        elif shadowed:
+            files = " (" + ", ".join(str(file) for file in [*shadowed, config.path]) + ")" if verbose else ""
+            reason = (
+                f"Parallel MCP is defined in multiple files{files}. "
+                "Keep the Parallel entry in one file, then retry with --force."
+            )
+            skipped.update(dict.fromkeys(targets, reason))
             failed = True
         else:
             pending.append((config, targets))
     if pending:
         token = _control_token() if any(config.name in targets for config, targets in pending) else None
-        configured = []
         for config, targets in pending:
-            label = ", ".join(targets)
             cli = config.name in targets
             url = LOGIN_URL if token or not cli else MCP_URL
             try:
                 config.write(url)
             except (OSError, ValueError, TOMLKitError):
-                click.echo(f"{label}: could not write configuration at {config.path}.", err=True)
+                skipped.update(dict.fromkeys(targets, f"could not write configuration{location(config.path)}."))
                 failed = True
             else:
-                click.echo(f"{label}: configured Parallel MCP in {config.path}.")
                 if cli:
-                    configured.append(config)
-                if url == LOGIN_URL:
-                    _desktop_sign_in(targets)
-                else:
-                    for name in targets:
-                        if name in DESKTOP_SIGN_IN:
-                            click.echo(
-                                f"{name}: Shares the CLI's free MCP entry. "
-                                f"To use app sign-in, run parallel-cli configure-mcp {name} --force."
+                    status = _seed_credentials(config, token, force, pi_version) if token else "free (not signed in)"
+                    added[config.name] = status + location(config.path)
+                for name in targets:
+                    if name in DESKTOP_SIGN_IN:
+                        status = f"→ sign in: {DESKTOP_SIGN_IN[name]}"
+                        if url != LOGIN_URL:
+                            status = (
+                                "shares the CLI's free MCP entry → sign in: "
+                                f"run parallel-cli configure-mcp {name} --force"
                             )
-        if token:
-            _seed_credentials(configured, token, force, pi_version)
+                        added[name] = status + location(config.path)
+    for title, icon, rows in (
+        ("Added", "✓", added),
+        ("Already set up (use --force to replace)", "↺", existing),
+        ("Not installed", "–", missing),
+        ("Not applied", "✗", skipped),
+    ):
+        if rows:
+            click.echo(title)
+            width = max(len(AGENT_LABELS[name]) for name in rows)
+            for name, detail in rows.items():
+                click.echo(f"  {icon} {AGENT_LABELS[name]:<{width}}  {detail}".rstrip())
     if failed:
         raise click.ClickException("Some agents could not be configured.")

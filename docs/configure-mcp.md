@@ -14,6 +14,8 @@ parallel-cli configure-mcp codex claude
 
 CLI targets are `codex`, `claude` (Claude Code), `antigravity`, `pi` (0.99.0 or later), and `opencode`. Desktop targets are `claude-desktop`, `codex-desktop`, and `antigravity-desktop`. The command updates user-level configuration and leaves other MCP servers alone. It skips any existing server named `parallel`; pass `--force` to replace that entry. Restart or reload the agent after configuring it.
 
+Results are grouped by what was added, already set up, not installed (with `--all`), or not applied. Pass `--verbose` to show configuration file paths.
+
 ## Desktop apps
 
 Desktop-only setup uses `https://mcp.parallel.ai/mcp?login` even if you aren't signed in to `parallel-cli`. It doesn't create an API key. Complete sign-in in the app.
@@ -40,7 +42,7 @@ On macOS, updates up to 4,032 bytes pass the sign-in document to `security` thro
 
 If you're logged out or using API-key authentication, the command configures the unauthenticated, rate-limited free MCP. It does not copy your API key into the agents. To switch to authenticated MCP, unset `PARALLEL_API_KEY` if set, run `parallel-cli login`, and rerun `configure-mcp` with `--force`.
 
-OpenCode merges settings from multiple files. If more than one user configuration file defines `parallel`, keep the entry in one of the files listed by the command before retrying with `--force`.
+OpenCode merges settings from multiple files. If more than one user configuration file defines `parallel`, pass `--verbose` to see the files, then keep the entry in just one before retrying with `--force`. OpenCode 2 uses its native OAuth import rather than the OpenCode 1 sign-in file. If you upgraded and still see a sign-in prompt, rerun `parallel-cli configure-mcp opencode --force`.
 
 If you set `OPENCODE_CONFIG_CONTENT`, edit that inline config directly or unset the variable before running the command.
 

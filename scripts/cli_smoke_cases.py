@@ -32,7 +32,6 @@ HELP_ONLY_COMMANDS = {
     ("completion", "install"),
     ("completion", "show"),
     ("config",),
-    ("configure-mcp",),
     ("research", "processors"),
     ("update",),
 }
@@ -534,6 +533,14 @@ def skills_cases(endpoint: str) -> tuple[Case, ...]:
 
 def cases(endpoint: str) -> tuple[Case, ...]:
     return (
+        Case(
+            "configure-mcp",
+            ("configure-mcp", "claude", "codex"),
+            (),
+            "Already set up (use --force to replace)\n  ↺ Codex",
+            files={".codex/config.toml": '[mcp_servers.parallel]\nurl = "https://example.com/mcp"\n'},
+            output_file=".claude.json",
+        ),
         *web_cases(),
         decide_case(),
         *research_cases(),

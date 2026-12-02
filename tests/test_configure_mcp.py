@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 import re
+import subprocess
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -239,7 +240,8 @@ def test_oauth_credentials_preserve_unrelated_config_and_skip_until_force(setup)
     before = tuple(path.read_bytes() for path in paths)
     result = setup.run(main, args)
     assert result.exit_code == 0
-    assert result.output.count("already configured") == 2
+    assert "Already set up (use --force to replace)" in result.output
+    assert result.output.count("  ↺ ") == 2
     assert tuple(path.read_bytes() for path in paths) == before
     setup.control.assert_called_once()
     assert setup.provision.call_count == 2
@@ -339,8 +341,8 @@ def test_macos_keychain_stores_use_agent_oauth_without_provisioning(setup, monke
     assert result.exit_code == 0, result.output
     assert "codex mcp login parallel" in result.output
     assert "claude mcp login parallel" in result.output
-    assert "codex: Sign in with: codex mcp login parallel" in result.output.splitlines()
-    assert "claude: Could not set up sign-in automatically. Sign in with: claude mcp login parallel" in result.output
+    assert "✓ Codex        → sign in: codex mcp login parallel" in result.output
+    assert "Could not set up sign-in automatically. → sign in: claude mcp login parallel" in result.output
     assert not re.search(
         r"keychain|keyring|credential store", result.output.replace(str(setup.home), "~"), re.IGNORECASE
     )
@@ -475,7 +477,7 @@ def test_macos_claude_does_not_write_unrecognized_or_split_data(setup, monkeypat
 
     assert result.exit_code == 0, result.output
     assert mcp.LOGIN_URL in (setup.home / ".claude.json").read_text()
-    assert "Sign in with: claude mcp login parallel" in result.output
+    assert "→ sign in: claude mcp login parallel" in result.output
     assert "fixture-other-token" not in result.output
     assert run.call_count == 1
     setup.provision.assert_not_called()
@@ -501,7 +503,7 @@ def test_macos_claude_revokes_unstored_oauth_without_printing_it(setup, monkeypa
     result = setup.run(main, ["configure-mcp", "claude"])
 
     assert result.exit_code == 0, result.output
-    assert "Sign in with: claude mcp login parallel" in result.output
+    assert "→ sign in: claude mcp login parallel" in result.output
     assert "fixture-access-token" not in result.output
     assert security.call_count == 3
     _assert_provisioned_for(setup, "claude")
@@ -520,7 +522,7 @@ def test_unrecognized_store_falls_back_and_is_preserved(setup, content):
     result = setup.run(main, ["configure-mcp", "claude", "--force"])
     assert result.exit_code == 0, result.output
     assert "claude mcp login parallel" in result.output
-    assert "claude: Could not set up sign-in automatically. Sign in with: claude mcp login parallel" in result.output
+    assert "Could not set up sign-in automatically. → sign in: claude mcp login parallel" in result.output
     assert not re.search(r"keychain|keyring|credential store", result.output, re.IGNORECASE)
     assert store.read_text() == content
     assert mcp.LOGIN_URL in (setup.home / ".claude.json").read_text()
@@ -675,7 +677,7 @@ def test_partial_store_failure_revokes_only_failed_agents_credential(setup, monk
 
     assert result.exit_code == 0, result.output
     assert "pi mcp login parallel" in result.output
-    assert "pi: Could not set up sign-in automatically. Sign in with: pi mcp login parallel" in result.output
+    assert "Could not set up sign-in automatically. → sign in: pi mcp login parallel" in result.output
     assert not (setup.home / ".pi/agent/mcp-auth.json").exists()
     assert "fixture-access-token" in (setup.home / ".local/share/opencode/mcp-auth.json").read_text()
     setup.revoke.assert_called_once_with("fixture-control", setup.created["fixture-pi-1"])
@@ -686,9 +688,9 @@ def test_all_detects_only_installed_agents(setup, monkeypatch):
     monkeypatch.setattr(mcp.subprocess, "run", Mock(return_value=SimpleNamespace(stdout="0.99.0\n")))
     result = setup.run(main, ["configure-mcp", "--all"])
     assert result.exit_code == 0, result.output
-    assert "antigravity: configured" in result.output
-    assert "pi: configured" in result.output
-    assert "codex:" not in result.output
+    assert "✓ Antigravity CLI" in result.output
+    assert "✓ Pi" in result.output
+    assert "– Codex" in result.output
     assert not (setup.home / ".codex").exists()
 
 
@@ -703,7 +705,7 @@ def test_pi_without_native_mcp_is_skipped(setup, monkeypatch, targets, exit_code
 
     assert result.exit_code == exit_code, result.output
     assert "Update to Pi 0.99.0 or later" in result.output
-    assert "claude: configured" in result.output
+    assert "✓ Claude Code" in result.output
     assert not (setup.home / ".pi").exists()
     assert "PARALLEL_API_KEY" not in version.call_args.kwargs["env"]
     setup.provision.assert_not_called()
@@ -746,11 +748,11 @@ def test_all_detects_macos_desktop_apps_without_treating_shared_configs_as_cli_i
 
     for result in (first, second):
         assert result.exit_code == 0, result.output
-        assert "claude-desktop: In Claude" in result.output
-        assert "codex-desktop: configured" in result.output
-        assert "antigravity-desktop: configured" in result.output
-        assert "codex:" not in result.output
-        assert "antigravity:" not in result.output
+        assert "✗ Claude Desktop" in result.output
+        assert "✓ Codex app" in result.output
+        assert "✓ Antigravity app" in result.output
+        assert "  – Codex" in result.output.splitlines()
+        assert "– Antigravity CLI" in result.output
     setup.control.assert_not_called()
     setup.provision.assert_not_called()
 
@@ -769,7 +771,7 @@ def test_all_detects_windows_desktop_apps(setup, monkeypatch):
     result = setup.run(main, ["configure-mcp", "--all"])
 
     assert result.exit_code == 0, result.output
-    assert all(f"{name}:" in result.output for name in mcp.DESKTOP_TARGETS)
+    assert all(mcp.AGENT_LABELS[name] in result.output for name in mcp.DESKTOP_TARGETS)
     assert not (roaming / "Claude/claude_desktop_config.json").exists()
     setup.provision.assert_not_called()
 
@@ -781,8 +783,8 @@ def test_all_detects_linux_desktop_executables_without_provisioning(setup, monke
     result = setup.run(main, ["configure-mcp", "--all"])
 
     assert result.exit_code == 0, result.output
-    assert all(f"{name}:" in result.output for name in mcp.DESKTOP_TARGETS)
-    assert "antigravity:" not in result.output
+    assert all(mcp.AGENT_LABELS[name] in result.output for name in mcp.DESKTOP_TARGETS)
+    assert "– Antigravity CLI" in result.output
     setup.control.assert_not_called()
     setup.provision.assert_not_called()
 
@@ -804,8 +806,10 @@ def test_shared_desktop_and_cli_configs_written_once_preserving_cli_auth(setup, 
     )
 
     assert result.exit_code == 0, result.output
-    assert "codex-desktop, codex: configured" in result.output
-    assert "antigravity, antigravity-desktop: configured" in result.output
+    assert all(
+        f"✓ {mcp.AGENT_LABELS[name]}" in result.output
+        for name in ("codex", "codex-desktop", "antigravity", "antigravity-desktop")
+    )
     assert write.call_count == 2
     assert tomlkit.parse(codex.read_text()).unwrap()["mcp_servers"]["other"] == {"command": "example"}
     if authenticated:
@@ -853,7 +857,7 @@ def test_antigravity_accepts_current_cli_jsonc_config(setup):
 
     skipped = setup.run(main, args)
     assert skipped.exit_code == 0, skipped.output
-    assert "already configured" in skipped.output
+    assert "↺ Antigravity CLI" in skipped.output
     assert config.read_bytes() == before
 
     replaced = setup.run(main, [*args, "--force"])
@@ -867,7 +871,7 @@ def test_no_targets_does_not_check_auth(setup, monkeypatch):
     monkeypatch.setattr(mcp, "_installed", lambda *args: False)
     result = setup.run(main, ["configure-mcp", "--all"])
     assert result.exit_code == 0
-    assert "No supported coding agents detected" in result.output
+    assert result.output.startswith("Not installed\n")
     setup.control.assert_not_called()
 
 
@@ -954,11 +958,11 @@ def test_opencode_substituted_keys_leave_all_layers_intact(setup, monkeypatch, d
     upper.write_text('{"autoupdate": false}')
     before = (lower.read_bytes(), upper.read_bytes())
 
-    result = setup.run(main, ["configure-mcp", "opencode", *options])
+    result = setup.run(main, ["configure-mcp", "opencode", "--verbose", *options])
 
     if has_literal_entry and not options:
         assert result.exit_code == 0, result.output
-        assert "already configured" in result.output
+        assert "↺ OpenCode" in result.output
     else:
         assert result.exit_code == 1, result.output
         assert str(lower.resolve()) in result.output
@@ -988,7 +992,7 @@ def test_opencode_inline_config_leaves_files_untouched(setup, monkeypatch, force
     assert "private-fixture.invalid" not in result.output
     assert path.read_bytes() == original
     if force:
-        assert "claude: configured Parallel MCP" in result.output
+        assert "✓ Claude Code" in result.output
     else:
         setup.control.assert_not_called()
     setup.provision.assert_not_called()
@@ -1007,7 +1011,7 @@ def test_opencode_preserves_existing_parallel_in_lower_priority_config(setup):
     result = setup.run(main, ["configure-mcp", "opencode"])
 
     assert result.exit_code == 0, result.output
-    assert "already configured" in result.output
+    assert "↺ OpenCode" in result.output
     assert (lower.read_bytes(), upper.read_bytes()) == before
     setup.control.assert_not_called()
 
@@ -1041,7 +1045,7 @@ def test_opencode_multi_file_force_preserves_config_if_replacement_cannot_be_wri
 
     monkeypatch.setattr(mcp, "_write_private", fail_target_write)
 
-    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+    result = setup.run(main, ["configure-mcp", "opencode", "--force", "--verbose"])
 
     assert result.exit_code == 1
     assert (lower.read_bytes(), upper.read_bytes()) == before
@@ -1068,7 +1072,7 @@ def test_opencode_force_replaces_both_parallel_entries_in_one_file(setup, monkey
     result = setup.run(main, ["configure-mcp", "opencode", "--force"])
 
     assert result.exit_code == 0, result.output
-    assert "configured Parallel MCP" in result.output
+    assert "✓ OpenCode" in result.output
     assert (lower.read_bytes(), upper.read_bytes()) == before
     data = json.loads(custom.read_text())["mcp"]
     assert data["parallel"] == {"type": "remote", "url": mcp.MCP_URL, "oauth": False}
@@ -1084,10 +1088,10 @@ def test_opencode_force_stops_before_replacing_url_if_a_lower_layer_is_invalid(s
     lower.write_text('{"mcp": false}')
     upper.write_text(json.dumps({"mcp": {"servers": {"parallel": existing}}}))
     before = (lower.read_bytes(), upper.read_bytes())
-    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+    result = setup.run(main, ["configure-mcp", "opencode", "--force", "--verbose"])
 
     assert result.exit_code == 1
-    assert f"at {lower.resolve()}." in result.output
+    assert f"({lower.resolve()})" in result.output
     assert (lower.read_bytes(), upper.read_bytes()) == before
     setup.provision.assert_not_called()
 
@@ -1137,7 +1141,7 @@ def test_pi_legacy_url_credentials_are_preserved(setup, monkeypatch, force, vers
     else:
         setup.provision.assert_not_called()
         assert store.read_bytes() == before
-        assert "kept existing Parallel MCP sign-in" in result.output
+        assert "kept existing sign-in" in result.output
 
 
 @pytest.mark.parametrize("version", [(0, 99, 0), (0, 99, 2), (1, 0, 0)])
@@ -1179,3 +1183,54 @@ def test_pi_unknown_version_leaves_credentials_to_native_sign_in(setup):
     assert json.loads(store.with_name("mcp.json").read_text())["mcpServers"]["parallel"] == {"url": mcp.LOGIN_URL}
     assert store.read_text() == content
     setup.provision.assert_not_called()
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_opencode_v2_imports_oauth_through_stdin(setup, monkeypatch, imported):
+    setup.control.side_effect = None
+    setup.control.return_value = "fixture-control"
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: "/bin/opencode" if name == "opencode" else None)
+    run = Mock(
+        side_effect=[
+            SimpleNamespace(stdout="opencode v2.4.3\n"),
+            SimpleNamespace(stderr="Imported 1 credential\n" if imported else "Imported 0 credentials\n"),
+            SimpleNamespace(),
+        ]
+    )
+    monkeypatch.setattr(mcp.subprocess, "run", run)
+
+    result = setup.run(main, ["configure-mcp", "opencode", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert str(setup.home) not in result.output
+    assert not (setup.home / ".local/share/opencode/mcp-auth.json").exists()
+    invocation = run.call_args_list[1]
+    assert invocation.args[0] == ["/bin/opencode", "auth", "import"]
+    [entry] = json.loads(invocation.kwargs["input"])
+    assert entry["integrationID"] == "mcp_70f626149c88b188"
+    assert entry["active"] is True
+    assert entry["value"] == {
+        "type": "oauth",
+        "methodID": entry["integrationID"],
+        "access": "fixture-access-token",
+        "refresh": "fixture-rotated-opencode-1",
+        "expires": (NOW + 3600) * 1000,
+        "metadata": {
+            "serverUrl": mcp.LOGIN_URL,
+            "tokenType": "Bearer",
+            "issuer": ISSUER,
+            "scope": "*",
+            "client": {"client_id": "fixture-opencode-1", "token_endpoint_auth_method": "none"},
+            "discovery": {"authorizationServer": ISSUER, "resource": mcp.LOGIN_URL},
+        },
+    }
+    assert "fixture-access-token" not in result.output
+    if imported:
+        assert "✓ OpenCode  signed in" in result.output
+        assert run.call_args.args[0] == ["/bin/opencode", "api", "POST", f"/api/credential/{entry['id']}/activate"]
+        assert run.call_args.kwargs["stdin"] == subprocess.DEVNULL
+        setup.revoke.assert_not_called()
+    else:
+        assert "→ sign in: opencode mcp auth parallel" in result.output
+        assert run.call_count == 2
+        setup.revoke.assert_called_once_with("fixture-control", setup.created["fixture-opencode-1"])
