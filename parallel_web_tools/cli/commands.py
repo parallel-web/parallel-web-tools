@@ -26,6 +26,7 @@ from rich.table import Table
 from rich.text import Text
 
 from parallel_web_tools import __version__
+from parallel_web_tools.cli.configure_mcp import configure_mcp
 from parallel_web_tools.cli.skills import create_skills_group
 from parallel_web_tools.core import (
     AVAILABLE_PROCESSORS,
@@ -931,6 +932,7 @@ def config_cmd(key: str | None, value: str | None, output_json: bool):
 
 
 main.add_command(create_skills_group(console, _handle_error, EXIT_BAD_INPUT, EXIT_API_ERROR))
+main.add_command(configure_mcp)
 
 
 # =============================================================================
