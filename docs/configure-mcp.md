@@ -39,3 +39,5 @@ When you need to sign in yourself, the command prints the next step. On macOS, t
 If you're logged out or using API-key authentication, the command configures the unauthenticated, rate-limited free MCP. It does not copy your API key into the agents. To switch to authenticated MCP, unset `PARALLEL_API_KEY` if set, run `parallel-cli login`, and rerun `configure-mcp` with `--force`.
 
 OpenCode merges settings from multiple files. If more than one user configuration file defines `parallel`, keep the entry in one of the files listed by the command before retrying with `--force`.
+
+If an OpenCode config uses `{env:...}` or `{file:...}` in top-level keys or MCP server names, edit the config directly or use literal names and retry. For manual setup, add a `remote` server named `parallel` under `mcp`. Use `https://mcp.parallel.ai/mcp` with `"oauth": false` for free access, or use `https://mcp.parallel.ai/mcp?login` and run `opencode mcp auth parallel` to sign in. Substitutions in values are preserved.

@@ -78,7 +78,12 @@ class AgentConfig:
 
 
 _JSON5_TRIVIA = re.compile(r"(?:[\s\ufeff]+|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)*")
+_OPENCODE_SUBSTITUTION = re.compile(r"\{(?:env|file):[^}]+\}")
 _JSON5_KEY = re.compile(r"""("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^\s\ufeff:/]+)""")
+
+
+class SubstitutedOpenCodeKey(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -97,6 +102,8 @@ def _json5_members(source: str, opening: int) -> dict[str, Json5Member]:
         key = _JSON5_KEY.match(source, position)
         if key is None:
             raise ValueError("Expected a configuration key")
+        if _OPENCODE_SUBSTITUTION.search(key[0]):
+            raise SubstitutedOpenCodeKey
         name = next(iter(json5.loads("{" + key[0] + ":null}")))
         colon = _json5_trivia_end(source, key.end())
         value_start = _json5_trivia_end(source, colon + 1)
@@ -120,7 +127,17 @@ def _json5_trivia_end(source: str, position: int) -> int:
 class OpenCodeConfig(AgentConfig):
     source: str
     nested: bool = False
-    remove_nested_parallel: bool = False
+    has_envelope: bool = False
+
+    def validate_keys(self) -> None:
+        # Substitutions may change the effective MCP map or server names.
+        if not _OPENCODE_SUBSTITUTION.search(self.source):
+            return
+        root = _json5_members(self.source, _json5_trivia_end(self.source, 0))
+        if "mcp" in root:
+            mcp = _json5_members(self.source, root["mcp"].value_start)
+            if self.has_envelope:
+                _json5_members(self.source, mcp["servers"].value_start)
 
     def write(self, url: str) -> None:
         entry: dict[str, Any] = {"url": url, "type": "remote"}
@@ -149,7 +166,7 @@ class OpenCodeConfig(AgentConfig):
             return self._insert(opening, members, "parallel", entry)
 
         edits = [(parallel.value_start, parallel.end, json.dumps(entry))]
-        if self.remove_nested_parallel:
+        if self.has_envelope and not self.nested and "parallel" in self.data["mcp"]["servers"]:
             nested = _json5_members(self.source, members["servers"].value_start)
             duplicate = nested["parallel"]
             comma = duplicate.comma
@@ -178,8 +195,9 @@ class OpenCodeConfig(AgentConfig):
 
 
 class InvalidOpenCodeConfig(ValueError):
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, substituted_key: bool = False):
         self.path = path
+        self.substituted_key = substituted_key
 
 
 @dataclass(frozen=True)
@@ -591,14 +609,14 @@ def _load_config(name: str, path: Path) -> AgentConfig:
         if not any(key in nested and not isinstance(nested[key], MutableMapping) for key in ("type", "enabled")):
             # OpenCode prefers the flat entry when both layouts define the same name.
             if "parallel" in servers:
-                return OpenCodeConfig(name, path, data, servers, content, remove_nested_parallel="parallel" in nested)
-            return OpenCodeConfig(name, path, data, nested, content, nested=True)
+                return OpenCodeConfig(name, path, data, servers, content, has_envelope=True)
+            return OpenCodeConfig(name, path, data, nested, content, nested=True, has_envelope=True)
     if name == "opencode":
         return OpenCodeConfig(name, path, data, servers, content)
     return AgentConfig(name, path, data, servers)
 
 
-def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list[Path]]:
+def _load_opencode(default: Path, layers: list[Path], force: bool) -> tuple[AgentConfig, list[Path]]:
     # Keep the last precedence position when multiple paths refer to the same file.
     paths = list(dict.fromkeys(path.resolve() for path in reversed(layers)))
     default = default.resolve()
@@ -607,10 +625,20 @@ def _load_opencode(default: Path, layers: list[Path]) -> tuple[AgentConfig, list
     configs = []
     for path in reversed(paths):
         try:
-            configs.append(_load_config("opencode", path))
+            config = _load_config("opencode", path)
+            assert isinstance(config, OpenCodeConfig)
+            configs.append(config)
         except (OSError, ValueError) as exc:
             raise InvalidOpenCodeConfig(path) from exc
     existing = [config for config in configs if "parallel" in config.servers]
+    if force or not existing:
+        for config in configs:
+            try:
+                config.validate_keys()
+            except ValueError as exc:
+                raise InvalidOpenCodeConfig(
+                    config.path, substituted_key=isinstance(exc, SubstitutedOpenCodeKey)
+                ) from exc
     if existing:
         return existing[-1], [config.path for config in existing[:-1]]
     return next(config for config in configs if config.path == default), []
@@ -748,13 +776,20 @@ def configure_mcp(agents: tuple[str, ...], all_agents: bool, force: bool) -> Non
             continue
         try:
             if name == "opencode":
-                config, shadowed = _load_opencode(path, opencode_layers)
+                config, shadowed = _load_opencode(path, opencode_layers, force)
             else:
                 config, shadowed = _load_config(name, path), []
         except (OSError, ValueError, TOMLKitError) as exc:
             if isinstance(exc, InvalidOpenCodeConfig):
                 path = exc.path
-            click.echo(f"{label}: could not read a valid configuration at {path}.", err=True)
+            if isinstance(exc, InvalidOpenCodeConfig) and exc.substituted_key:
+                click.echo(
+                    f"{label}: found a substituted configuration or MCP server name in {path}. "
+                    "Edit the OpenCode config directly, or replace the substituted name with a literal name and retry.",
+                    err=True,
+                )
+            else:
+                click.echo(f"{label}: could not read a valid configuration at {path}.", err=True)
             failed = True
             continue
         if "parallel" in config.servers and not force:

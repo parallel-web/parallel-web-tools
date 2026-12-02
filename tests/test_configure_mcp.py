@@ -788,6 +788,42 @@ def test_opencode_preserves_raw_substitutions_and_escaped_braces(setup):
     _assert_minted_for(setup, "opencode")
 
 
+@pytest.mark.parametrize("options", [[], ["--force"]])
+@pytest.mark.parametrize(
+    ("document", "has_literal_entry"),
+    [
+        ('{"{env:FIXTURE_SCOPE}": {"parallel": {"enabled": false}}}', False),
+        ('{"mcp": {"{env:FIXTURE_NAME}": {"enabled": false}}}', False),
+        ('{"mcp": {"servers": {"{file:./name.txt}": {"enabled": false}}}}', False),
+        ('{"mcp": {"parallel": {"enabled": false}, "servers": {"{env:FIXTURE_NAME}": {"enabled": false}}}}', True),
+    ],
+)
+def test_opencode_substituted_keys_leave_all_layers_intact(setup, monkeypatch, document, has_literal_entry, options):
+    directory = setup.home / ".config/opencode"
+    directory.mkdir(parents=True)
+    lower = directory / "config.json"
+    upper = directory / "opencode.jsonc"
+    monkeypatch.setenv("FIXTURE_SCOPE", "mcp")
+    monkeypatch.setenv("FIXTURE_NAME", "parallel")
+    (directory / "name.txt").write_text("parallel")
+    lower.write_text(document)
+    upper.write_text('{"autoupdate": false}')
+    before = (lower.read_bytes(), upper.read_bytes())
+
+    result = setup.run(main, ["configure-mcp", "opencode", *options])
+
+    if has_literal_entry and not options:
+        assert result.exit_code == 0, result.output
+        assert "already configured" in result.output
+    else:
+        assert result.exit_code == 1, result.output
+        assert str(lower.resolve()) in result.output
+        assert "Edit the OpenCode config directly" in result.output
+    assert (lower.read_bytes(), upper.read_bytes()) == before
+    setup.control.assert_not_called()
+    setup.mint.assert_not_called()
+
+
 def test_opencode_preserves_existing_parallel_in_lower_priority_config(setup):
     directory = setup.home / ".config/opencode"
     directory.mkdir(parents=True)
