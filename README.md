@@ -153,14 +153,7 @@ parallel-cli search -q "bitcoin price" --after-date 2026-01-01 --json
 
 # Search specific domains
 parallel-cli search "SEC filings for Apple" --include-domains sec.gov --json
-
-# Find images and their source pages
-parallel-cli images search --query "Golden Gate Bridge sunset" --query "Golden Gate Bridge panorama" --json
 ```
-
-Image search requires at least one `--query`. Add `--objective` to refine the
-results or `--mode fast` for lower latency. The default mode is `advanced`.
-See the [Images API quickstart](https://docs.parallel.ai/image-search/image-search-quickstart).
 
 ### 3. Extract Content from URLs
 
@@ -255,6 +248,16 @@ parallel-cli memory clear --scope-key workspace_acme --confirm-clear --json
 Omit `--scope-key` / `--memory-scope-key` to use personal Memory when the
 credential and account are eligible. Application credentials require a stable
 scope key containing only letters, digits, underscores, or hyphens.
+
+### 7. Search Images
+
+```bash
+parallel-cli images search --query "Golden Gate Bridge sunset" --query "Golden Gate Bridge panorama" --json
+```
+
+Image search requires at least one `--query`. Add `--objective` to refine the
+results or `--mode fast` for lower latency. The default mode is `advanced`.
+See the [Images API quickstart](https://docs.parallel.ai/image-search/image-search-quickstart).
 
 ## Non-Interactive Mode (for AI Agents & Scripts)
 
