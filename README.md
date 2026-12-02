@@ -270,7 +270,7 @@ parallel-cli research poll trun_xxx --json               # wait and get result
 
 # Follow-up: reuse context from a previous task
 parallel-cli research run "follow-up question" --previous-interaction-id trun_xxx --json
-parallel-cli enrich run --data '[...]' --previous-interaction-id trun_xxx --json
+parallel-cli enrich run --data '[...]' --target enriched.csv --intent "..." --previous-interaction-id trun_xxx --json
 
 # Exit codes: 0=ok, 2=bad input, 3=auth error, 4=api error, 5=timeout
 ```

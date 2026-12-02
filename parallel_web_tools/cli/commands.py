@@ -1804,6 +1804,14 @@ def enrich_run(
                 raise click.UsageError("Use --data OR --source, not both.")
             if source_type and source_type != "csv":
                 raise click.UsageError("--data only works with CSV output (--source-type csv).")
+            # --data is processed as CSV, so results are always written as CSV. A .json
+            # target used to receive CSV text and then fail when read back as JSON, after
+            # the (billed) enrichment had already run. Reject it before calling the API.
+            if target and os.path.splitext(target)[1].lower() in (".json", ".jsonl"):
+                raise click.UsageError(
+                    f"--data writes its results as CSV, so use a .csv --target (got '{target}'). "
+                    "Add --json to also print the results as JSON."
+                )
 
             temp_csv_path, inferred_cols = parse_inline_data(inline_data)
             source = temp_csv_path
