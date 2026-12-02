@@ -59,6 +59,7 @@ from parallel_web_tools.core import (
     ingest_findall,
     list_monitor_events,
     list_monitors,
+    load_schema,
     login_flow,
     logout,
     poll_findall,
@@ -84,7 +85,6 @@ _CLI_EXTRAS_AVAILABLE = False
 if not _STANDALONE_MODE:
     try:
         from parallel_web_tools.cli.planner import create_config_interactive, save_config
-        from parallel_web_tools.core import run_enrichment
 
         _CLI_EXTRAS_AVAILABLE = True
     except ImportError:
@@ -1755,6 +1755,9 @@ def enrich():
 @click.option("--processor", type=click.Choice(AVAILABLE_PROCESSORS), help="Processor to use")
 @click.option("--data", "inline_data", help="Inline JSON data array (alternative to --source)")
 @click.option("--no-wait", is_flag=True, help="Return immediately after creating task group (don't poll)")
+@click.option(
+    "--include-basis", is_flag=True, help="Include citations, reasoning, and confidence in CSV or JSON results"
+)
 @click.option("--dry-run", is_flag=True, help="Show what would be executed without making API calls")
 @click.option("--json", "output_json", is_flag=True, help="Output results as JSON to stdout")
 @click.option("-o", "--output", "output_file", type=click.Path(), help="Save results to JSON file")
@@ -1773,6 +1776,7 @@ def enrich_run(
     processor: str | None,
     inline_data: str | None,
     no_wait: bool,
+    include_basis: bool,
     dry_run: bool,
     output_json: bool,
     output_file: str | None,
@@ -1846,7 +1850,7 @@ def enrich_run(
 
             if not output_json:
                 console.print(f"[bold cyan]Running enrichment from {config_file}...[/bold cyan]\n")
-            result = run_enrichment(config_file, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
+            config = load_schema(config_file)
         else:
             # After validation, these are guaranteed non-None
             assert source_type is not None
@@ -1937,7 +1941,13 @@ def enrich_run(
 
             if not output_json:
                 console.print(f"[bold cyan]Running enrichment: {source} -> {target}[/bold cyan]\n")
-            result = run_enrichment_from_dict(config, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
+
+        result = run_enrichment_from_dict(
+            config,
+            no_wait=no_wait,
+            previous_interaction_id=previous_interaction_id,
+            include_basis=include_basis,
+        )
 
         if no_wait and result:
             if output_json:
@@ -1947,7 +1957,8 @@ def enrich_run(
                 console.print(f"Track progress: {result['url']}")
                 console.print(f"[dim]Runs: {result['num_runs']}[/dim]")
                 console.print("\n[dim]Use 'parallel-cli enrich status <id>' to check status[/dim]")
-                console.print("[dim]Use 'parallel-cli enrich poll <id>' to wait for results[/dim]")
+                poll_options = " --include-basis --json" if include_basis else ""
+                console.print(f"[dim]Use 'parallel-cli enrich poll <id>{poll_options}' to wait for results[/dim]")
 
             if output_file:
                 with open(output_file, "w") as f:
@@ -1958,15 +1969,23 @@ def enrich_run(
             # Wait mode completed - read back target file for JSON/output if requested
             if output_json or output_file:
                 # Try to read enrichment results from the target file
+                if include_basis:
+                    target = config["target"]
                 results_data: Any = None
                 if target and os.path.exists(target):
+                    target_is_json = (
+                        config["source_type"].lower() == "json" if include_basis else target.endswith(".json")
+                    )
                     with open(target) as f:
-                        if target.endswith(".json"):
+                        if target_is_json:
                             results_data = json.load(f)
                         else:
                             # CSV target - convert to list of dicts
                             reader = csv.DictReader(f)
                             results_data = list(reader)
+                            if include_basis:
+                                for row in results_data:
+                                    row["_basis"] = json.loads(row["_basis"])
 
                 if results_data is not None:
                     if output_file:
@@ -2149,11 +2168,13 @@ def enrich_status(taskgroup_id: str, output_json: bool):
 @click.option("--timeout", type=int, default=3600, show_default=True, help="Max wait time in seconds")
 @click.option("--poll-interval", type=int, default=5, show_default=True, help="Seconds between status checks")
 @click.option("--json", "output_json", is_flag=True, help="Output results as JSON to stdout")
+@click.option("--include-basis", is_flag=True, help="Include citations, reasoning, and confidence in JSON results")
 @click.option("-o", "--output", "output_file", type=click.Path(), help="Save results to JSON file")
 def enrich_poll(
     taskgroup_id: str,
     timeout: int,
     poll_interval: int,
+    include_basis: bool,
     output_json: bool,
     output_file: str | None,
 ):
@@ -2187,6 +2208,7 @@ def enrich_poll(
             poll_interval=poll_interval,
             on_progress=on_progress,
             source="cli",
+            include_basis=include_basis,
         )
 
         completed = sum(1 for r in results if "output" in r)

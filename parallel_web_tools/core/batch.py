@@ -8,7 +8,10 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from parallel.types import TaskRunJsonOutput, TaskRunTextOutput
 
 from parallel_web_tools.core.auth import create_client
 from parallel_web_tools.core.user_agent import ClientSource
@@ -95,6 +98,12 @@ def extract_basis(output) -> list[dict[str, Any]]:
             basis_list.append(entry)
 
     return basis_list
+
+
+def _serialize_task_basis(output: TaskRunJsonOutput | TaskRunTextOutput | None) -> list[dict[str, Any]]:
+    """Preserve the SDK's full research basis, including optional citation titles."""
+    basis = getattr(output, "basis", None) or []
+    return [entry.model_dump(mode="json", exclude_unset=True) for entry in basis]
 
 
 def enrich_batch(
@@ -318,6 +327,8 @@ def poll_task_group(
     poll_interval: int = 5,
     on_progress: Callable[[int, int, int], None] | None = None,
     source: ClientSource = "python",
+    *,
+    include_basis: bool = False,
 ) -> list[dict[str, Any]]:
     """Poll a task group until completion and collect results.
 
@@ -328,6 +339,7 @@ def poll_task_group(
         poll_interval: Seconds between status checks (default: 5).
         on_progress: Optional callback called with (completed, failed, total).
         source: Client source identifier for User-Agent.
+        include_basis: Include research basis alongside each successful output.
 
     Returns:
         List of result dicts (raw enrichment results, no Pydantic validation).
@@ -367,8 +379,11 @@ def poll_task_group(
             result: dict[str, Any] = {}
             if event.input and hasattr(event.input, "input"):
                 result["input"] = event.input.input
-            if content := getattr(event.output, "content", None):
+            content = getattr(event.output, "content", None)
+            if content or (include_basis and content is not None):
                 result["output"] = _parse_content(content)
+                if include_basis:
+                    result["_basis"] = _serialize_task_basis(event.output)
             elif event.run.error:
                 result["error"] = str(event.run.error)
             else:
@@ -386,6 +401,8 @@ def run_tasks(
     source: ClientSource = "python",
     timeout: int = 3600,
     previous_interaction_id: str | None = None,
+    *,
+    include_basis: bool = False,
 ) -> list[Any]:
     """Run batch tasks using Pydantic models for schema.
 
@@ -394,6 +411,7 @@ def run_tasks(
     Args:
         timeout: Max seconds to wait for completion (default: 3600 = 1 hour).
         previous_interaction_id: Interaction ID from a previous task to reuse as context.
+        include_basis: Include research basis in each result row.
     """
     logger = logging.getLogger(__name__)
 
@@ -432,14 +450,15 @@ def run_tasks(
                 input_val = InputModel.model_validate(event.input.input if event.input else {})
                 content = _parse_content(event.output.content)
                 output_val = OutputModel.model_validate(content)
-                results.append(
-                    {
-                        **input_val.model_dump(),
-                        **output_val.model_dump(),
-                        "batch_id": batch_id,
-                        "insertion_timestamp": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
+                row = {
+                    **input_val.model_dump(),
+                    **output_val.model_dump(),
+                    "batch_id": batch_id,
+                    "insertion_timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+                if include_basis:
+                    row["_basis"] = _serialize_task_basis(event.output)
+                results.append(row)
             except Exception as e:
                 logger.warning(f"Failed to parse result: {e}")
 

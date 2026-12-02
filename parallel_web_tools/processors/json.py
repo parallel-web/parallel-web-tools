@@ -11,7 +11,11 @@ logger = logging.getLogger(__name__)
 
 
 def process_json(
-    schema: InputSchema, no_wait: bool = False, previous_interaction_id: str | None = None
+    schema: InputSchema,
+    no_wait: bool = False,
+    previous_interaction_id: str | None = None,
+    *,
+    include_basis: bool = False,
 ) -> dict[str, Any] | None:
     """Process JSON file and enrich data."""
     logger.info("Processing JSON file: %s", schema.source)
@@ -29,7 +33,12 @@ def process_json(
 
     # Process all rows in batch
     output_rows = run_tasks(
-        data, InputModel, OutputModel, schema.processor, previous_interaction_id=previous_interaction_id
+        data,
+        InputModel,
+        OutputModel,
+        schema.processor,
+        previous_interaction_id=previous_interaction_id,
+        include_basis=include_basis,
     )
 
     # Write results to target JSON

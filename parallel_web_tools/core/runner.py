@@ -9,18 +9,35 @@ logger = logging.getLogger(__name__)
 
 
 def _run_processor(
-    parsed_schema: InputSchema, no_wait: bool = False, previous_interaction_id: str | None = None
+    parsed_schema: InputSchema,
+    no_wait: bool = False,
+    previous_interaction_id: str | None = None,
+    *,
+    include_basis: bool = False,
 ) -> dict | None:
     """Run the appropriate processor for the given schema."""
+    if include_basis and parsed_schema.source_type not in (SourceType.CSV, SourceType.JSON):
+        raise ValueError("--include-basis is only supported for CSV and JSON enrichment.")
+
     match parsed_schema.source_type:
         case SourceType.CSV:
             from parallel_web_tools.processors.csv import process_csv
 
-            return process_csv(parsed_schema, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
+            return process_csv(
+                parsed_schema,
+                no_wait=no_wait,
+                previous_interaction_id=previous_interaction_id,
+                include_basis=include_basis,
+            )
         case SourceType.JSON:
             from parallel_web_tools.processors.json import process_json
 
-            return process_json(parsed_schema, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
+            return process_json(
+                parsed_schema,
+                no_wait=no_wait,
+                previous_interaction_id=previous_interaction_id,
+                include_basis=include_basis,
+            )
         case SourceType.DUCKDB:
             from parallel_web_tools.processors.duckdb import process_duckdb
 
@@ -67,7 +84,11 @@ def run_enrichment(
 
 
 def run_enrichment_from_dict(
-    config: dict, no_wait: bool = False, previous_interaction_id: str | None = None
+    config: dict,
+    no_wait: bool = False,
+    previous_interaction_id: str | None = None,
+    *,
+    include_basis: bool = False,
 ) -> dict | None:
     """Run data enrichment using a configuration dictionary.
 
@@ -75,6 +96,7 @@ def run_enrichment_from_dict(
         config: Configuration dictionary matching YAML schema
         no_wait: If True, return taskgroup info without waiting for completion.
         previous_interaction_id: Interaction ID from a previous task to reuse as context.
+        include_basis: Include research basis in CSV or JSON output.
 
     Example:
         >>> config = {
@@ -90,7 +112,12 @@ def run_enrichment_from_dict(
     parsed_schema = parse_schema(config)
 
     logger.info(f"Running enrichment: {parsed_schema.source} -> {parsed_schema.target}")
-    result = _run_processor(parsed_schema, no_wait=no_wait, previous_interaction_id=previous_interaction_id)
+    result = _run_processor(
+        parsed_schema,
+        no_wait=no_wait,
+        previous_interaction_id=previous_interaction_id,
+        include_basis=include_basis,
+    )
 
     if no_wait:
         return result
