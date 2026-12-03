@@ -37,7 +37,11 @@ def process_csv(
 
     # Write results to target CSV
     with open(schema.target, "w", newline="") as f:
-        fieldnames = output_rows[0].keys()
+        if output_rows:
+            fieldnames = list(output_rows[0].keys())
+        else:
+            # No run returned a row (every run failed): write the header only
+            fieldnames = [*InputModel.model_fields, *OutputModel.model_fields, "batch_id", "insertion_timestamp"]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(output_rows)
