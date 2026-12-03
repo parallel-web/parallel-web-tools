@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 
 class CreateAppResponseModel(BaseModel):
@@ -163,3 +163,57 @@ class CreateOAuthCredentialResponse(BaseModel):
         datetime, Field(description="Refresh token expiry. Each refresh extends it", title="Refresh Token Expires At")
     ]
     created_at: Annotated[datetime, Field(description="Created At", title="Created At")]
+
+
+class UsageLineItemResponse(BaseModel):
+    product: Annotated[
+        str,
+        Field(description="Billed product name, as it appears on invoices", title="Product"),
+    ]
+    api_key_id: Annotated[
+        str | None,
+        Field(
+            description="API key the usage was billed under; null when the usage is not attributed to a specific key",
+            title="Api Key Id",
+        ),
+    ] = None
+    api_key_name: Annotated[
+        str | None,
+        Field(
+            description="Display name of that API key; null when the usage is not attributed to a key or the key has since been deleted or rotated",
+            title="Api Key Name",
+        ),
+    ] = None
+    app_name: Annotated[
+        str | None,
+        Field(description="App the usage was billed under, when grouped", title="App Name"),
+    ] = None
+    processor: Annotated[
+        str | None,
+        Field(description="Processor the usage was billed under, when grouped", title="Processor"),
+    ] = None
+    quantity: Annotated[float, Field(description="Billed usage quantity", title="Quantity")]
+    total_cost_cents: Annotated[
+        float,
+        Field(
+            description="Total cost of this line item in cents (quantity already applied)",
+            title="Total Cost Cents",
+        ),
+    ]
+    currency: Annotated[str, Field(description="Currency code, e.g. USD", title="Currency")]
+
+
+class UsageSpanResponse(BaseModel):
+    start_time: Annotated[AwareDatetime, Field(description="Span start, inclusive (UTC)", title="Start Time")]
+    end_time: Annotated[AwareDatetime, Field(description="Span end, exclusive (UTC)", title="End Time")]
+    line_items: Annotated[
+        list[UsageLineItemResponse] | None,
+        Field(description="Usage breakdown for this span", title="Line Items"),
+    ] = None
+
+
+class UsageResponse(BaseModel):
+    usage: Annotated[
+        list[UsageSpanResponse] | None,
+        Field(description="Usage spans, ascending by start time", title="Usage"),
+    ] = None

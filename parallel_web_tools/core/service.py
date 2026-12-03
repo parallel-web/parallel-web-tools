@@ -7,6 +7,7 @@ Wraps the subset of ``/service/v1/*`` endpoints the CLI consumes:
 - ``DELETE /service/v1/apps/{app_id}/oauth-credentials/{credential_id}`` — revoke an OAuth credential
 - ``GET  /service/v1/balance``                         — read the org's prepaid balance
 - ``POST /service/v1/balance/add``                     — charge Stripe and top up balance
+- ``GET  /service/v1/usage``                           — read the org's billed usage
 
 Request and response shapes are parsed with the Pydantic models in
 :mod:`parallel_web_tools.core.service_types` (auto-generated from the OpenAPI
@@ -19,6 +20,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from typing import Any
 
 from pydantic import ValidationError
@@ -31,15 +33,17 @@ from parallel_web_tools.core.service_types import (
     CreateOAuthCredentialRequest,
     CreateOAuthCredentialResponse,
     GetAppsForOrgResponseModel,
+    UsageResponse,
 )
 
 
 class ServiceApiError(Exception):
     """Raised when the service API returns an error or an unexpected payload."""
 
-    def __init__(self, message: str, *, safe_reason: str | None = None):
+    def __init__(self, message: str, *, safe_reason: str | None = None, status_code: int | None = None):
         super().__init__(message)
         self.safe_reason = safe_reason
+        self.status_code = status_code
 
 
 def _safe_http_reason(status: int, body_text: str) -> str:
@@ -94,7 +98,23 @@ def _request(
         elif method == "DELETE" and "/oauth-credentials/" in path:
             reason = f"delete OAuth credential: {reason}"
             raise ServiceApiError(reason, safe_reason=reason) from None
-        raise ServiceApiError(f"{method} {path} failed: {e.code} - {body_text}", safe_reason=reason) from e
+        raise ServiceApiError(
+            f"{method} {path} failed: {e.code} - {body_text}", safe_reason=reason, status_code=e.code
+        ) from e
+
+
+def get_usage(
+    access_token: str, start_date: date, end_date: date, interval: str
+) -> tuple[dict[str, Any], UsageResponse]:
+    """Return the raw and parsed billed usage for the caller's organization."""
+    query = urllib.parse.urlencode(
+        {"start_date": start_date.isoformat(), "end_date": end_date.isoformat(), "interval": interval}
+    )
+    data = _request("GET", f"/service/v1/usage?{query}", access_token)
+    try:
+        return data, UsageResponse.model_validate(data)
+    except ValidationError as e:
+        raise ServiceApiError(f"Unexpected /service/v1/usage response: {e}") from e
 
 
 def list_apps(access_token: str) -> list[AppItem]:

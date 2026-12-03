@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+from datetime import date, datetime, timezone
 from unittest import mock
 
 import pytest
@@ -26,6 +28,8 @@ from parallel_web_tools.cli.commands import (
     validate_enrich_args,
     write_json_output,
 )
+from parallel_web_tools.core import credentials, service
+from parallel_web_tools.core.service_types import UsageResponse
 
 
 @pytest.fixture
@@ -3041,6 +3045,108 @@ class TestBalanceGetCommand:
 
         assert result.exit_code == EXIT_API_ERROR
         assert "Balance API error" in result.output
+
+
+class TestUsageGetCommand:
+    @pytest.fixture
+    def control_tokens(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(credentials, "CREDENTIALS_FILE", tmp_path / "auth.json")
+        monkeypatch.setattr(credentials, "LEGACY_CREDENTIALS_FILE", tmp_path / "credentials.json")
+        tokens = credentials.ControlApiTokens(access_token="atk", access_token_scopes=["usage:read"])
+        state = credentials.Credentials(
+            selected_org_id="org",
+            orgs={"org": credentials.OrgCredentials(control_api=tokens)},
+        )
+        credentials.save(state)
+        return state
+
+    @pytest.fixture
+    def usage_response(self):
+        item = {"product": "Search", "processor": "fast", "currency": "USD"}
+        return {
+            "usage": [
+                {
+                    "start_time": "2026-12-01T00:00:00Z",
+                    "end_time": "2026-12-02T00:00:00Z",
+                    "line_items": [
+                        {**item, "app_name": "one", "api_key_id": "a", "quantity": 2, "total_cost_cents": 0.25},
+                        {**item, "app_name": "two", "api_key_id": "b", "quantity": 3, "total_cost_cents": 1},
+                        {**item, "processor": "other", "quantity": 4, "total_cost_cents": 200},
+                    ],
+                },
+            ],
+        }
+
+    @pytest.mark.parametrize(
+        ("flags", "expected_start", "expected_end"),
+        [
+            ([], date(2026, 11, 3), date(2026, 12, 3)),
+            (["--end", "2026-12-01"], date(2026, 11, 1), date(2026, 12, 1)),
+        ],
+    )
+    def test_date_defaults(self, runner, control_tokens, flags, expected_start, expected_end):
+        with (
+            mock.patch("parallel_web_tools.cli.commands.datetime") as clock,
+            mock.patch.object(service, "get_usage", return_value=({"usage": []}, UsageResponse())) as get_usage,
+        ):
+            clock.now.return_value = datetime(2026, 12, 2, 23, 59, tzinfo=timezone.utc)
+            result = runner.invoke(main, ["usage", "get", *flags])
+
+        assert result.exit_code == 0, result.output
+        get_usage.assert_called_once_with("atk", expected_start, expected_end, "daily")
+        if not flags:
+            clock.now.assert_called_once_with(timezone.utc)
+
+    def test_table_aggregates_app_and_key_and_keeps_fractional_cents(self, runner, control_tokens, usage_response):
+        with mock.patch.object(
+            service, "get_usage", return_value=(usage_response, UsageResponse.model_validate(usage_response))
+        ):
+            result = runner.invoke(main, ["usage", "get"], env={"COLUMNS": "100"})
+
+        assert result.exit_code == 0, result.output
+        rows = [line for line in result.output.splitlines() if "Search" in line]
+        assert len(rows) == 2
+        assert re.search(r"2026-12-01.*Search.*fast.*\b5\b.*\$0\.0125", rows[0])
+        assert re.search(r"other.*\b4\b.*\$2\.00", rows[1])
+        assert re.search(r"Total.*\$2\.0125", result.output)
+
+    def test_json_preserves_raw_response(self, runner, control_tokens, usage_response):
+        usage_response["future_field"] = "unchanged"
+        with mock.patch.object(
+            service, "get_usage", return_value=(usage_response, UsageResponse.model_validate(usage_response))
+        ) as get_usage:
+            result = runner.invoke(
+                main, ["usage", "get", "--start", "2026-12-01", "--end", "2026-12-02", "--interval", "weekly", "--json"]
+            )
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == usage_response
+        get_usage.assert_called_once_with("atk", date(2026, 12, 1), date(2026, 12, 2), "weekly")
+
+    def test_missing_scope_requires_login(self, runner, control_tokens):
+        control_tokens.orgs["org"].control_api.access_token_scopes = ["balance:read"]
+        credentials.save(control_tokens)
+        with mock.patch.object(service, "get_usage") as get_usage:
+            result = runner.invoke(main, ["usage", "get", "--json"])
+
+        assert result.exit_code == EXIT_AUTH_ERROR, result.output
+        assert (
+            json.loads(result.output)["error"]["message"]
+            == "Missing 'usage:read' permission; re-run 'parallel-cli login'"
+        )
+        get_usage.assert_not_called()
+
+    def test_forbidden_requires_org_admin(self, runner, control_tokens):
+        with mock.patch.object(service, "get_usage", side_effect=service.ServiceApiError("forbidden", status_code=403)):
+            result = runner.invoke(main, ["usage", "get"])
+
+        assert result.exit_code == EXIT_AUTH_ERROR, result.output
+        assert "Only organization admins can view billed usage." in result.output
+
+    def test_rejects_non_iso_date(self, runner):
+        result = runner.invoke(main, ["usage", "get", "--start", "2026-12-1"])
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "YYYY-MM-DD" in result.output
 
 
 class TestBalanceAddCommand:

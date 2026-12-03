@@ -7,6 +7,9 @@ import os
 import sys
 import tempfile
 import time
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -74,6 +77,7 @@ from parallel_web_tools.core import (
     validate_memory_scope_key,
 )
 from parallel_web_tools.core.deprecation import record_body_warnings
+from parallel_web_tools.core.service_types import UsageResponse
 
 # Standalone CLI (PyInstaller) has limited features to reduce bundle size
 # YAML config and interactive planner require: pip install parallel-web-tools[cli]
@@ -804,6 +808,104 @@ def balance_add(ctx: click.Context, amount_cents: int, idempotency_key_override:
         output_json,
         prefix_lines=[f"[green]Added {_format_cents(amount_cents)} to balance.[/green]"],
     )
+
+
+def _parse_usage_date(ctx: click.Context, param: click.Parameter, value: str | None) -> date | None:
+    if value is None:
+        return None
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise click.BadParameter("expected a UTC date in YYYY-MM-DD format", ctx, param) from None
+    if day.isoformat() != value:
+        raise click.BadParameter("expected a UTC date in YYYY-MM-DD format", ctx, param)
+    return day
+
+
+def _format_usage_cost(cents: Decimal, currency: str) -> str:
+    whole, fractional = f"{cents / 100:,.6f}".split(".")
+    amount = f"{whole}.{fractional.rstrip('0').ljust(2, '0')}"
+    return f"${amount}" if currency == "USD" else f"{amount} {currency}"
+
+
+def _render_usage(response: UsageResponse) -> None:
+    table = Table("Period (UTC)", "Product", "Processor")
+    table.add_column("Quantity", justify="right")
+    table.add_column("Cost", justify="right")
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    for span in response.usage or []:
+        first = span.start_time.astimezone(timezone.utc).date()
+        last = span.end_time.astimezone(timezone.utc).date() - timedelta(days=1)
+        period = str(first) if first == last else f"{first} to {last}"
+        quantities: dict[tuple[str, str | None, str], Decimal] = defaultdict(Decimal)
+        costs: dict[tuple[str, str | None, str], Decimal] = defaultdict(Decimal)
+        for item in span.line_items or []:
+            key = (item.product, item.processor, item.currency)
+            quantities[key] += Decimal(str(item.quantity))
+            costs[key] += Decimal(str(item.total_cost_cents))
+        for (product, processor, currency), cost in costs.items():
+            quantity = quantities[(product, processor, currency)]
+            table.add_row(
+                period,
+                Text(product),
+                Text(processor or "—"),
+                f"{quantity.normalize():,f}",
+                _format_usage_cost(cost, currency),
+            )
+            totals[currency] += cost
+    if not totals:
+        totals["USD"] = Decimal(0)
+    total_text = ", ".join(_format_usage_cost(cost, currency) for currency, cost in totals.items())
+    table.add_section()
+    table.add_row("Total", "", "", "", total_text, style="bold")
+    console.print(table)
+
+
+@main.group()
+def usage():
+    """Inspect the organization's billed usage."""
+
+
+@usage.command("get")
+@click.option(
+    "--start", callback=_parse_usage_date, help="Inclusive UTC date (YYYY-MM-DD); defaults to 30 days before --end."
+)
+@click.option("--end", callback=_parse_usage_date, help="Exclusive UTC date (YYYY-MM-DD); defaults to tomorrow UTC.")
+@click.option("--interval", type=click.Choice(["daily", "weekly", "monthly"]), default="daily", show_default=True)
+@click.option("--json", "output_json", is_flag=True, help="Output the raw API response as JSON.")
+def usage_get(start: date | None, end: date | None, interval: str, output_json: bool):
+    """Show billed usage and costs. Requires organization administrator access."""
+    from parallel_web_tools.core import service
+
+    end = end if end is not None else datetime.now(timezone.utc).date() + timedelta(days=1)
+    if start is None:
+        try:
+            start = end - timedelta(days=30)
+        except OverflowError:
+            raise click.BadParameter("cannot calculate a start date 30 days earlier", param_hint="--end") from None
+    if start >= end:
+        raise click.BadParameter("must be after --start", param_hint="--end")
+    try:
+        token = get_control_api_access_token(required_scope="usage:read")
+        raw, response = service.get_usage(token, start, end, interval)
+    except ReauthenticationRequired as e:
+        _handle_error(e, output_json=output_json, exit_code=EXIT_AUTH_ERROR, prefix="Authentication required")
+    except service.ServiceApiError as e:
+        if e.status_code == 403:
+            _handle_error(
+                service.ServiceApiError("Only organization admins can view billed usage."),
+                output_json=output_json,
+                exit_code=EXIT_AUTH_ERROR,
+                prefix="Access denied",
+            )
+        _handle_error(e, output_json=output_json, prefix="Usage API error")
+    except Exception as e:
+        _handle_error(e, output_json=output_json, prefix="Usage API error")
+
+    if output_json:
+        print(json.dumps(raw, indent=2))
+    else:
+        _render_usage(response)
 
 
 @main.command(name="update")
