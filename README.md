@@ -148,11 +148,14 @@ credential on the first API call that still has a valid login.
 # Natural language search
 parallel-cli search "What is Anthropic's latest AI model?" --json
 
-# Keyword search with filters
+# Keyword search with a publication date filter
 parallel-cli search -q "bitcoin price" --after-date 2026-01-01 --json
 
 # Search specific domains
 parallel-cli search "SEC filings for Apple" --include-domains sec.gov --json
+
+# Search archived page versions
+parallel-cli search -q "Artemis II launch date" --as-of 2026-03-31 --json
 ```
 
 ### 3. Extract Content from URLs
@@ -166,7 +169,12 @@ parallel-cli extract https://company.com --objective "Find pricing info" --json
 
 # Get full page content
 parallel-cli extract https://example.com --full-content --json
+
+# Extract an archived page version
+parallel-cli extract https://www.nasa.gov/mission/artemis-ii/ --as-of 2026-03-31T12:00:00Z --json
 ```
+
+`--as-of` requires Lookback access and also works with the `fetch` alias. A date alone sets the cutoff at 00:00 UTC. [Lookback docs](https://docs.parallel.ai/search/lookback)
 
 ### 4. Enrich Data
 
