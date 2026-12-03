@@ -261,14 +261,14 @@ def account_cases(endpoint: str) -> tuple[Case, ...]:
         ),
         Case(
             "usage get",
-            ("usage", "get", "--start", "2026-11-01", "--end", "2026-12-01", "--interval", "monthly", "--json"),
+            ("usage", "get", "--last", "1mo", "--interval", "monthly", "--json"),
             (
                 Exchange(
                     "GET",
                     "/service/v1/usage",
                     usage,
                     auth=BEARER,
-                    query={"start_date": ["2026-11-01"], "end_date": ["2026-12-01"], "interval": ["monthly"]},
+                    query={"interval": ["monthly"]},
                 ),
             ),
             usage,

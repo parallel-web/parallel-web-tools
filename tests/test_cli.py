@@ -3080,8 +3080,12 @@ class TestUsageGetCommand:
     @pytest.mark.parametrize(
         ("flags", "expected_start", "expected_end"),
         [
-            ([], date(2026, 11, 3), date(2026, 12, 3)),
-            (["--end", "2026-12-01"], date(2026, 11, 1), date(2026, 12, 1)),
+            ([], date(2026, 11, 26), date(2026, 12, 3)),
+            (["--end", "2026-12-01"], date(2026, 11, 24), date(2026, 12, 1)),
+            (["--last", "1d"], date(2026, 12, 2), date(2026, 12, 3)),
+            (["--last", "7d"], date(2026, 11, 26), date(2026, 12, 3)),
+            (["--last", "1w"], date(2026, 11, 26), date(2026, 12, 3)),
+            (["--last", "1mo"], date(2026, 11, 3), date(2026, 12, 3)),
         ],
     )
     def test_date_defaults(self, runner, control_tokens, flags, expected_start, expected_end):
@@ -3094,8 +3098,31 @@ class TestUsageGetCommand:
 
         assert result.exit_code == 0, result.output
         get_usage.assert_called_once_with("atk", expected_start, expected_end, "daily")
-        if not flags:
+        if "--end" not in flags:
             clock.now.assert_called_once_with(timezone.utc)
+
+    def test_last_month_clamps_to_end_of_february(self, runner, control_tokens):
+        with (
+            mock.patch("parallel_web_tools.cli.commands.datetime") as clock,
+            mock.patch.object(service, "get_usage", return_value=({"usage": []}, UsageResponse())) as get_usage,
+        ):
+            clock.now.return_value = datetime(2024, 3, 30, 12, tzinfo=timezone.utc)
+            result = runner.invoke(main, ["usage", "get", "--last", "1mo"])
+
+        assert result.exit_code == 0, result.output
+        get_usage.assert_called_once_with("atk", date(2024, 2, 29), date(2024, 3, 31), "daily")
+
+    @pytest.mark.parametrize("duration", ["0d", "-1w", "1.5mo", "1m", "7"])
+    def test_rejects_invalid_duration(self, runner, duration):
+        result = runner.invoke(main, ["usage", "get", "--last", duration])
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "expected a positive duration like 1d, 7d, 1w, or 1mo" in result.output
+
+    @pytest.mark.parametrize("flag", ["--start", "--end"])
+    def test_rejects_last_with_explicit_dates(self, runner, flag):
+        result = runner.invoke(main, ["usage", "get", "--last", "1w", flag, "2026-12-01"])
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "--last cannot be used with --start or --end" in result.output
 
     def test_table_aggregates_app_and_key_and_keeps_fractional_cents(self, runner, control_tokens, usage_response):
         with mock.patch.object(
@@ -3104,11 +3131,34 @@ class TestUsageGetCommand:
             result = runner.invoke(main, ["usage", "get"], env={"COLUMNS": "100"})
 
         assert result.exit_code == 0, result.output
-        rows = [line for line in result.output.splitlines() if "Search" in line]
+        rows = [line for line in result.output.splitlines() if "Search" in line and "subtotal" not in line]
         assert len(rows) == 2
         assert re.search(r"2026-12-01.*Search.*fast.*\b5\b.*\$0\.0125", rows[0])
         assert re.search(r"other.*\b4\b.*\$2\.00", rows[1])
         assert re.search(r"Total.*\$2\.0125", result.output)
+
+    def test_table_groups_products_before_subtotals_and_grand_total(self, runner, control_tokens, usage_response):
+        first_span = usage_response["usage"][0]
+        first_span["line_items"].append({"product": "Task", "quantity": 1, "total_cost_cents": 99, "currency": "USD"})
+        usage_response["usage"].append(
+            {
+                "start_time": "2026-12-02T00:00:00Z",
+                "end_time": "2026-12-03T00:00:00Z",
+                "line_items": [{"product": "Search", "quantity": 1, "total_cost_cents": 2, "currency": "USD"}],
+            }
+        )
+        with mock.patch.object(
+            service, "get_usage", return_value=(usage_response, UsageResponse.model_validate(usage_response))
+        ):
+            result = runner.invoke(main, ["usage", "get"], env={"COLUMNS": "100"})
+
+        assert result.exit_code == 0, result.output
+        rows = [line for line in result.output.splitlines() if line.startswith("│")]
+        assert re.search(r"2026-12-02.*Search.*\$0\.02", rows[-5])
+        assert re.search(r"Search subtotal.*\$2\.0325", rows[-4])
+        assert re.search(r"Task.*\$0\.99", rows[-3])
+        assert re.search(r"Task subtotal.*\$0\.99", rows[-2])
+        assert re.search(r"Total.*\$3\.0225", rows[-1])
 
     def test_json_preserves_raw_response(self, runner, control_tokens, usage_response):
         usage_response["future_field"] = "unchanged"

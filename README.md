@@ -144,10 +144,12 @@ integrations send a raw API key, so they need `PARALLEL_API_KEY` or an explicit
 credential on the first API call that still has a valid login.
 
 Organization admins can run `parallel-cli usage get` to see billed usage and costs
-for the last 30 UTC days, including today. Re-run `parallel-cli login` if prompted
-to grant `usage:read`. Use `--start` (inclusive) and `--end` (exclusive) for a
-custom date range, `--interval weekly` or `--interval monthly` to group periods,
-and `--json` for the raw [Usage Data API](https://docs.parallel.ai/integrations/usage-api) response.
+for the last 7 UTC days, including today, with a cost subtotal per API.
+Use `--last 1d`, `--last 1w`, or `--last 1mo` for a relative window
+(`mo` counts calendar months), or specify `--start` (inclusive) and `--end`
+(exclusive) for a custom range. Use `--interval weekly` or `--interval monthly`
+to group periods, or `--json` for the raw [Usage Data API](https://docs.parallel.ai/integrations/usage-api) response.
+Re-run `parallel-cli login` if prompted to grant `usage:read`.
 
 ### 2. Search the Web
 

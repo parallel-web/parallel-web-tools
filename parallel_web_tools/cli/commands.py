@@ -4,9 +4,11 @@ import csv
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
+from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -828,11 +830,32 @@ def _format_usage_cost(cents: Decimal, currency: str) -> str:
     return f"${amount}" if currency == "USD" else f"{amount} {currency}"
 
 
+def _usage_start_for_duration(end: date, duration: str) -> date:
+    match = re.fullmatch(r"([0-9]+)(d|w|mo)", duration)
+    if match is None or not match[1].strip("0"):
+        raise click.BadParameter("expected a positive duration like 1d, 7d, 1w, or 1mo", param_hint="--last")
+    try:
+        count = int(match[1])
+        if match[2] == "d":
+            return end - timedelta(days=count)
+        if match[2] == "w":
+            return end - timedelta(weeks=count)
+        year, month_index = divmod(end.year * 12 + end.month - 1 - count, 12)
+        month = month_index + 1
+        return date(year, month, min(end.day, monthrange(year, month)[1]))
+    except (OverflowError, ValueError):
+        raise click.BadParameter("duration is too large", param_hint="--last") from None
+
+
+def _format_usage_totals(totals: dict[str, Decimal]) -> str:
+    return ", ".join(_format_usage_cost(cost, currency) for currency, cost in totals.items())
+
+
 def _render_usage(response: UsageResponse) -> None:
     table = Table("Period (UTC)", "Product", "Processor")
     table.add_column("Quantity", justify="right")
     table.add_column("Cost", justify="right")
-    totals: dict[str, Decimal] = defaultdict(Decimal)
+    rows: dict[str, list[tuple[str, str | None, str, Decimal, Decimal]]] = defaultdict(list)
     for span in response.usage or []:
         first = span.start_time.astimezone(timezone.utc).date()
         last = span.end_time.astimezone(timezone.utc).date() - timedelta(days=1)
@@ -845,6 +868,12 @@ def _render_usage(response: UsageResponse) -> None:
             costs[key] += Decimal(str(item.total_cost_cents))
         for (product, processor, currency), cost in costs.items():
             quantity = quantities[(product, processor, currency)]
+            rows[product].append((period, processor, currency, quantity, cost))
+
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    for product, product_rows in rows.items():
+        subtotal: dict[str, Decimal] = defaultdict(Decimal)
+        for period, processor, currency, quantity, cost in product_rows:
             table.add_row(
                 period,
                 Text(product),
@@ -852,11 +881,12 @@ def _render_usage(response: UsageResponse) -> None:
                 f"{quantity.normalize():,f}",
                 _format_usage_cost(cost, currency),
             )
+            subtotal[currency] += cost
+        table.add_row("", Text(f"{product} subtotal"), "", "", _format_usage_totals(subtotal), style="bold")
+        table.add_section()
+        for currency, cost in subtotal.items():
             totals[currency] += cost
-    if not totals:
-        totals["USD"] = Decimal(0)
-    total_text = ", ".join(_format_usage_cost(cost, currency) for currency, cost in totals.items())
-    table.add_section()
+    total_text = _format_usage_totals(totals or {"USD": Decimal(0)})
     table.add_row("Total", "", "", "", total_text, style="bold")
     console.print(table)
 
@@ -868,21 +898,28 @@ def usage():
 
 @usage.command("get")
 @click.option(
-    "--start", callback=_parse_usage_date, help="Inclusive UTC date (YYYY-MM-DD); defaults to 30 days before --end."
+    "--start", callback=_parse_usage_date, help="Inclusive UTC date (YYYY-MM-DD); defaults to 7 days before --end."
 )
 @click.option("--end", callback=_parse_usage_date, help="Exclusive UTC date (YYYY-MM-DD); defaults to tomorrow UTC.")
+@click.option(
+    "--last", help="Relative window including today (e.g. 1d, 7d, 1w, 1mo). Cannot be used with --start or --end."
+)
 @click.option("--interval", type=click.Choice(["daily", "weekly", "monthly"]), default="daily", show_default=True)
 @click.option("--json", "output_json", is_flag=True, help="Output the raw API response as JSON.")
-def usage_get(start: date | None, end: date | None, interval: str, output_json: bool):
+def usage_get(start: date | None, end: date | None, last: str | None, interval: str, output_json: bool):
     """Show billed usage and costs. Requires organization administrator access."""
     from parallel_web_tools.core import service
 
+    if last is not None and (start is not None or end is not None):
+        raise click.UsageError("--last cannot be used with --start or --end.")
     end = end if end is not None else datetime.now(timezone.utc).date() + timedelta(days=1)
+    if last is not None:
+        start = _usage_start_for_duration(end, last)
     if start is None:
         try:
-            start = end - timedelta(days=30)
+            start = end - timedelta(days=7)
         except OverflowError:
-            raise click.BadParameter("cannot calculate a start date 30 days earlier", param_hint="--end") from None
+            raise click.BadParameter("cannot calculate a start date 7 days earlier", param_hint="--end") from None
     if start >= end:
         raise click.BadParameter("must be after --start", param_hint="--end")
     try:
