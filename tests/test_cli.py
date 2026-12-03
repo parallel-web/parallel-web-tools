@@ -529,6 +529,71 @@ class TestEnrichRunCommand:
         assert result.exit_code != 0
         assert "csv" in result.output.lower()
 
+    @staticmethod
+    def _write_csv_like_the_processor(config, **_kwargs):
+        """Stand-in for run_enrichment_from_dict: the CSV processor writes CSV to the target."""
+        import csv as csv_module
+
+        with open(config["target"], "w", newline="") as f:
+            writer = csv_module.DictWriter(f, fieldnames=["company", "hq_city"])
+            writer.writeheader()
+            writer.writerow({"company": "Parallel Web Systems", "hq_city": "Palo Alto"})
+
+    @pytest.mark.parametrize("target_name", ["enriched.json", "ENRICHED.JSON", "enriched.jsonl"])
+    def test_enrich_run_data_rejects_non_csv_target_before_calling_api(self, runner, tmp_path, target_name):
+        """--data always writes CSV; a .json target used to fail with exit 4 after a billed run."""
+        target = tmp_path / target_name
+        with mock.patch(
+            "parallel_web_tools.cli.commands.run_enrichment_from_dict",
+            side_effect=self._write_csv_like_the_processor,
+        ) as mock_run:
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--data",
+                    '[{"company": "Parallel Web Systems"}]',
+                    "--target",
+                    str(target),
+                    "--enriched-columns",
+                    '[{"name": "hq_city", "description": "Headquarters city"}]',
+                    "--json",
+                ],
+            )
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert ".csv" in result.output
+        mock_run.assert_not_called()
+        assert not target.exists()
+
+    @pytest.mark.parametrize("target_name", ["enriched.csv", "ENRICHED.CSV", "enriched"])
+    def test_enrich_run_data_with_csv_target_returns_json_rows(self, runner, tmp_path, target_name):
+        """The supported path: --data + .csv target + --json prints the enriched rows."""
+        target = tmp_path / target_name
+        with mock.patch(
+            "parallel_web_tools.cli.commands.run_enrichment_from_dict",
+            side_effect=self._write_csv_like_the_processor,
+        ) as mock_run:
+            result = runner.invoke(
+                main,
+                [
+                    "enrich",
+                    "run",
+                    "--data",
+                    '[{"company": "Parallel Web Systems"}]',
+                    "--target",
+                    str(target),
+                    "--enriched-columns",
+                    '[{"name": "hq_city", "description": "Headquarters city"}]',
+                    "--json",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        mock_run.assert_called_once()
+        assert json.loads(result.output) == [{"company": "Parallel Web Systems", "hq_city": "Palo Alto"}]
+
     def test_enrich_run_data_invalid_json(self, runner):
         """Should error with invalid JSON data."""
         result = runner.invoke(
