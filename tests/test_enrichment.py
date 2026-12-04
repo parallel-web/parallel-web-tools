@@ -1040,6 +1040,49 @@ class TestPollTaskGroup:
         assert results[0]["input"] == {"company": "X"}
 
 
+class TestProcessCsv:
+    """Tests for the CSV processor."""
+
+    def test_writes_header_when_every_run_fails(self, tmp_path):
+        """Should write a header-only CSV, not crash, when no run returns a row."""
+        from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+        from parallel_web_tools.processors.csv import process_csv
+
+        source_file = tmp_path / "input.csv"
+        target_file = tmp_path / "output.csv"
+        source_file.write_text("company\nGoogle\n")
+
+        schema = InputSchema(
+            source=str(source_file),
+            target=str(target_file),
+            source_type=SourceType.CSV,
+            source_columns=[Column("company", "Company name")],
+            enriched_columns=[Column("ceo", "CEO name")],
+        )
+
+        mock_client = mock.MagicMock()
+        mock_client.task_group.create.return_value = mock.MagicMock(task_group_id="tgrp_fail")
+        mock_client.task_group.add_runs.return_value = mock.MagicMock(run_ids=["run_1"])
+        mock_client.task_group.retrieve.return_value = mock.MagicMock(
+            status=mock.MagicMock(is_active=False, task_run_status_counts={"failed": 1})
+        )
+        mock_client.task_group.get_runs.return_value = [
+            mock.MagicMock(
+                type="task_run.state",
+                input=mock.MagicMock(input={"company": "Google"}),
+                output=None,
+                run=mock.MagicMock(error="Processing failed"),
+            )
+        ]
+
+        with mock.patch("parallel_web_tools.core.batch.create_client", return_value=mock_client):
+            with mock.patch("parallel_web_tools.core.batch.time.sleep"):
+                result = process_csv(schema)
+
+        assert result is None
+        assert target_file.read_text().splitlines() == ["company,ceo,batch_id,insertion_timestamp"]
+
+
 class TestProcessJson:
     """Tests for the JSON processor."""
 
