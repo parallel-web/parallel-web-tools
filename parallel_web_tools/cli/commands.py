@@ -43,6 +43,7 @@ from parallel_web_tools.core import (
     RESEARCH_PROCESSORS,
     MemoryInputError,
     MemoryKind,
+    MonitorQueryError,
     ReauthenticationRequired,
     cancel_findall_run,
     cancel_monitor,
@@ -3806,7 +3807,7 @@ def monitor():
 @click.option(
     "--processor",
     type=click.Choice(list(MONITOR_PROCESSORS)),
-    help="Monitor processor (default: lite). 'base' is more thorough at higher cost.",
+    help="Monitor processor (default: lite). 'base' and 'core' are progressively more thorough and cost more.",
 )
 @click.option("--webhook", help="Webhook URL for event delivery")
 @click.option("--metadata", "metadata_json", help="Metadata as JSON string")
@@ -4034,6 +4035,15 @@ def monitor_get(monitor_id: str, output_json: bool):
     "-f",
     help="Updated frequency (e.g. 1h, 6h, 1d, 2w; or aliases hourly/daily/weekly/every_two_weeks).",
 )
+@click.option(
+    "--processor",
+    type=click.Choice(list(MONITOR_PROCESSORS)),
+    help="Processor to use for subsequent monitor runs.",
+)
+@click.option(
+    "--query",
+    help="New event_stream query. Use for small prompt edits because change detection still compares against earlier results.",
+)
 @click.option("--webhook", help="Updated webhook URL")
 @click.option("--metadata", "metadata_json", help="Updated metadata as JSON string")
 @click.option(
@@ -4045,6 +4055,8 @@ def monitor_get(monitor_id: str, output_json: bool):
 def monitor_update(
     monitor_id: str,
     frequency: str | None,
+    processor: str | None,
+    query: str | None,
     webhook: str | None,
     metadata_json: str | None,
     advanced_settings_json: str | None,
@@ -4052,19 +4064,21 @@ def monitor_update(
 ):
     """Update an existing monitor.
 
-    MONITOR_ID is the monitor identifier. Note: query and task_run_id are
-    immutable — create a new monitor to change them.
+    MONITOR_ID is the monitor identifier.
 
     Examples:
 
         parallel-cli monitor update mon_abc --frequency 1h
 
         parallel-cli monitor update mon_abc --webhook https://example.com/hook
+
+        parallel-cli monitor update mon_abc --query "Track new Tesla SEC filings"
     """
-    if not any([frequency, webhook, metadata_json, advanced_settings_json]):
+    if query is None and not any([frequency, processor, webhook, metadata_json, advanced_settings_json]):
         _handle_error(
             click.UsageError(
-                "Provide at least one field to update (--frequency, --webhook, --metadata, --advanced-settings)"
+                "Provide at least one field to update "
+                "(--frequency, --processor, --query, --webhook, --metadata, --advanced-settings)"
             ),
             output_json=output_json,
             exit_code=EXIT_BAD_INPUT,
@@ -4085,6 +4099,8 @@ def monitor_update(
             webhook=webhook,
             metadata=metadata,
             advanced_settings=advanced_settings,
+            processor=processor,
+            query=query,
             source="cli",
         )
 
@@ -4097,6 +4113,8 @@ def monitor_update(
             if webhook:
                 console.print(f"[dim]Webhook: {webhook}[/dim]")
 
+    except MonitorQueryError as e:
+        _handle_error(e, output_json=output_json, exit_code=EXIT_BAD_INPUT)
     except Exception as e:
         _handle_error(e, output_json=output_json)
 

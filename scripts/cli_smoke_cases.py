@@ -498,27 +498,55 @@ def monitor_cases() -> tuple[Case, ...]:
     monitors = "/v1/monitors"
     path = f"{monitors}/{monitor_id}"
     monitor = {"monitor_id": monitor_id, "type": "event_stream", "frequency": "1d", "status": "active"}
-    updated = {**monitor, "frequency": "2d"}
+    created = {**monitor, "processor": "core"}
+    revised_query = "Product announcements from IANA"
+    advanced_settings = {"location": "us"}
+    revised_settings = {"query": revised_query, "advanced_settings": advanced_settings}
+    revised = {**monitor, "frequency": "2d", "processor": "base", "settings": revised_settings}
     listing = {"monitors": [monitor], "next_cursor": None}
     events = {"events": [], "next_cursor": None}
     return (
         Case(
             "monitor create",
-            ("monitor", "create", query, "--json"),
+            ("monitor", "create", query, "--processor", "core", "--json"),
             (
                 Exchange(
-                    "POST", monitors, monitor, {"frequency": "1d", "type": "event_stream", "settings": {"query": query}}
+                    "POST",
+                    monitors,
+                    created,
+                    {"frequency": "1d", "type": "event_stream", "settings": {"query": query}, "processor": "core"},
                 ),
             ),
-            monitor,
+            created,
         ),
         Case("monitor list", ("monitor", "list", "--json"), (Exchange("GET", monitors, listing),), listing),
         Case("monitor get", ("monitor", "get", monitor_id, "--json"), (Exchange("GET", path, monitor),), monitor),
         Case(
             "monitor update",
-            ("monitor", "update", monitor_id, "--frequency", "2d", "--json"),
-            (Exchange("POST", f"{path}/update", updated, {"frequency": "2d"}),),
-            updated,
+            (
+                "monitor",
+                "update",
+                monitor_id,
+                "--query",
+                revised_query,
+                "--advanced-settings",
+                json.dumps(advanced_settings),
+                "--processor",
+                "base",
+                "--frequency",
+                "2d",
+                "--json",
+            ),
+            (
+                Exchange("GET", path, monitor),
+                Exchange(
+                    "POST",
+                    f"{path}/update",
+                    revised,
+                    {"type": "event_stream", "settings": revised_settings, "processor": "base", "frequency": "2d"},
+                ),
+            ),
+            revised,
         ),
         Case(
             "monitor events",
