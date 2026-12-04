@@ -20,6 +20,7 @@ from cli_smoke_cases import (
     EXCLUDED_COMMANDS,
     FIXTURE_KEY,
     HELP_ONLY_COMMANDS,
+    IMAGE_QUERY,
     RESEARCH_ARGS,
     WEB_ARGS,
     Case,
@@ -225,6 +226,18 @@ def live_web(cli: Path, env: dict[str, str], cwd: Path) -> None:
         if not valid:
             raise SystemExit(f"parallel-cli {command} did not return the expected successful JSON result.")
         print(f"parallel-cli {command} passed (live API).", flush=True)
+
+    args = ("images", "search", "--query", IMAGE_QUERY, "--mode", "fast", "--json")
+    result = json_result(invoke_cli(cli, args, env, cwd), args)
+    if not (
+        isinstance(result, dict)
+        and result.get("search_id")
+        and isinstance(images := result.get("results"), list)
+        and images
+        and all(isinstance(image, dict) and image.get("image_url") and image.get("source_page_url") for image in images)
+    ):
+        raise SystemExit("parallel-cli images search did not return the expected successful JSON result.")
+    print("parallel-cli images search passed (live API).", flush=True)
 
 
 def live_research(cli: Path, env: dict[str, str], cwd: Path) -> None:
