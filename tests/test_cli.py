@@ -376,12 +376,12 @@ class TestSearchCommandHelp:
         assert result.exit_code == 0
         assert "published on or after" in result.output
 
-    def test_search_help_does_not_claim_excerpt_minimum(self, runner):
-        """Search accepts excerpt sizes below the removed 1000-character minimum."""
+    def test_search_help_marks_per_result_excerpt_limit_deprecated(self, runner):
         result = runner.invoke(main, ["search", "--help"])
         assert result.exit_code == 0
         assert "--excerpt-max-chars-per-result" in result.output
-        assert "min 1000" not in result.output
+        assert "Deprecated and ignored by Search." in result.output
+        assert "--excerpt-max-chars-total" in result.output
 
     def test_search_no_args(self, runner):
         """Should error without objective or query."""
@@ -1375,7 +1375,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1391,7 +1390,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1406,7 +1404,6 @@ class TestBuildSearchV1Kwargs:
             mode="one-shot",
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1420,7 +1417,6 @@ class TestBuildSearchV1Kwargs:
             mode="agentic",
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1435,7 +1431,6 @@ class TestBuildSearchV1Kwargs:
                 mode=new_mode,
                 max_results=None,
                 source_policy=None,
-                excerpt_max_chars_per_result=None,
                 excerpt_max_chars_total=None,
                 fetch_policy=None,
             )
@@ -1449,25 +1444,10 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=50000,
             fetch_policy=None,
         )
         assert kwargs["max_chars_total"] == 50000
-
-    def test_excerpt_per_result_nested_under_advanced_settings(self):
-        """Should nest excerpt_max_chars_per_result under advanced_settings.excerpt_settings."""
-        kwargs = build_search_v1_kwargs(
-            objective=None,
-            query=("q",),
-            mode=None,
-            max_results=None,
-            source_policy=None,
-            excerpt_max_chars_per_result=2000,
-            excerpt_max_chars_total=None,
-            fetch_policy=None,
-        )
-        assert kwargs["advanced_settings"]["excerpt_settings"] == {"max_chars_per_result": 2000}
 
     def test_max_results_nested_under_advanced_settings(self):
         """Should nest max_results under advanced_settings."""
@@ -1477,7 +1457,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=25,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1491,7 +1470,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy={"include_domains": ["example.com"]},
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
         )
@@ -1505,7 +1483,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy={"max_age_seconds": 3600},
         )
@@ -1519,7 +1496,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
             location="us",
@@ -1534,7 +1510,6 @@ class TestBuildSearchV1Kwargs:
             mode=None,
             max_results=None,
             source_policy=None,
-            excerpt_max_chars_per_result=None,
             excerpt_max_chars_total=None,
             fetch_policy=None,
             session_id="sess_abc",
@@ -1549,7 +1524,6 @@ class TestBuildSearchV1Kwargs:
             mode="agentic",
             max_results=15,
             source_policy={"include_domains": ["arxiv.org"], "after_date": "2024-01-01"},
-            excerpt_max_chars_per_result=5000,
             excerpt_max_chars_total=80000,
             fetch_policy={"max_age_seconds": 7200, "disable_cache_fallback": True},
             location="us",
@@ -1565,7 +1539,6 @@ class TestBuildSearchV1Kwargs:
         assert adv["source_policy"]["include_domains"] == ["arxiv.org"]
         assert adv["source_policy"]["after_date"] == "2024-01-01"
         assert adv["fetch_policy"] == {"max_age_seconds": 7200, "disable_cache_fallback": True}
-        assert adv["excerpt_settings"] == {"max_chars_per_result": 5000}
         assert adv["location"] == "us"
 
 
@@ -1826,6 +1799,37 @@ class TestSearchDeprecationWarnings:
         call_kwargs = mock_cli_client.search.call_args.kwargs
         assert call_kwargs["mode"] == expected_new
 
+    def test_per_result_excerpt_limit_warns_and_is_omitted(self, runner, mock_cli_client):
+        self._setup_mock_search(mock_cli_client)
+        result = runner.invoke(
+            main,
+            [
+                "search",
+                "test",
+                "--excerpt-max-chars-per-result",
+                "500",
+                "--excerpt-max-chars-total",
+                "1200",
+                "--max-results",
+                "3",
+                "--json",
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert result.stderr.strip() == (
+            "[deprecated] --excerpt-max-chars-per-result has no effect on Search. "
+            "Use --excerpt-max-chars-total to limit excerpt characters across all results."
+        )
+        assert json.loads(result.stdout)["search_id"] == "search_dep"
+        mock_cli_client.search.assert_called_once_with(
+            search_queries=["test"],
+            objective="test",
+            mode="basic",
+            max_chars_total=1200,
+            advanced_settings={"max_results": 3},
+        )
+
     @pytest.mark.parametrize("new_mode", ["turbo", "fast", "basic", "advanced"])
     def test_new_modes_do_not_emit_warning(self, runner, mock_cli_client, new_mode):
         """Should not warn when V1-native mode values are used."""
@@ -1873,6 +1877,20 @@ class TestExtractDeprecationWarnings:
         output = json.loads(result.stdout)
         # Excerpts should be stripped from the CLI output
         assert "excerpts" not in output["results"][0]
+
+    @pytest.mark.parametrize("command", ["extract", "fetch"])
+    def test_per_result_excerpt_limit_still_sent_without_warning(self, runner, mock_cli_client, command):
+        self._setup_mock_extract(mock_cli_client)
+        result = runner.invoke(
+            main,
+            [command, "https://example.com", "--excerpt-max-chars-per-result", "500", "--json"],
+        )
+
+        assert result.exit_code == 0
+        assert "[deprecated]" not in result.stderr
+        assert mock_cli_client.extract.call_args.kwargs["advanced_settings"] == {
+            "excerpt_settings": {"max_chars_per_result": 500},
+        }
 
     def test_no_no_excerpts_keeps_excerpts_and_no_warning(self, runner, mock_cli_client):
         """Default extract should not warn and should include excerpts."""

@@ -1283,7 +1283,6 @@ def build_search_v1_kwargs(
     mode: str | None,
     max_results: int | None,
     source_policy: dict[str, Any] | None,
-    excerpt_max_chars_per_result: int | None,
     excerpt_max_chars_total: int | None,
     fetch_policy: dict[str, Any] | None,
     location: str | None = None,
@@ -1318,8 +1317,6 @@ def build_search_v1_kwargs(
         advanced["source_policy"] = source_policy
     if fetch_policy:
         advanced["fetch_policy"] = fetch_policy
-    if excerpt_max_chars_per_result is not None:
-        advanced["excerpt_settings"] = {"max_chars_per_result": excerpt_max_chars_per_result}
     if location:
         advanced["location"] = location
     if advanced:
@@ -1345,7 +1342,11 @@ def build_search_v1_kwargs(
 @click.option("--include-domains", multiple=True, help="Only search these domains (comma-separated or repeated)")
 @click.option("--exclude-domains", multiple=True, help="Exclude these domains (comma-separated or repeated)")
 @click.option("--after-date", help="Only results published on or after this date (YYYY-MM-DD)")
-@click.option("--excerpt-max-chars-per-result", type=int, help="Max characters per result for excerpts")
+@click.option(
+    "--excerpt-max-chars-per-result",
+    type=int,
+    help="Deprecated and ignored by Search. Use --excerpt-max-chars-total instead.",
+)
 @click.option(
     "--excerpt-max-chars-total", type=int, default=60000, help="Max total characters for excerpts", show_default=True
 )
@@ -1396,6 +1397,12 @@ def search(
         new_mode = _DEPRECATED_SEARCH_MODE_ALIASES[mode]
         _emit_deprecation(f"--mode {mode} is a deprecated alias. Use --mode {new_mode} instead.")
 
+    if excerpt_max_chars_per_result is not None:
+        _emit_deprecation(
+            "--excerpt-max-chars-per-result has no effect on Search. "
+            "Use --excerpt-max-chars-total to limit excerpt characters across all results."
+        )
+
     source_policy: dict[str, Any] = {}
     if include_domains:
         source_policy["include_domains"] = parse_comma_separated(include_domains)
@@ -1426,7 +1433,6 @@ def search(
             mode=mode,
             max_results=max_results,
             source_policy=source_policy or None,
-            excerpt_max_chars_per_result=excerpt_max_chars_per_result,
             excerpt_max_chars_total=excerpt_max_chars_total,
             fetch_policy=fetch_policy or None,
             location=location,
