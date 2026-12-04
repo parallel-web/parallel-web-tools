@@ -26,7 +26,9 @@ DEFAULT_SERVICE_API_URL = "https://api.parallel.ai/account"
 DEFAULT_API_URL = "https://api.parallel.ai"
 
 CLIENT_ID = "parallel-cli"
-DEFAULT_SCOPE = "keys:read keys:create keys:delete apps:read apps:create apps:delete balance:read balance:add"
+DEFAULT_SCOPE = (
+    "keys:read keys:create keys:delete apps:read apps:create apps:delete balance:read balance:add usage:read"
+)
 
 PARALLEL_CLI_APP_NAME = "parallel-cli Users"
 

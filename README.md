@@ -73,6 +73,7 @@ parallel-cli
 ├── auth                    # Check authentication status
 ├── login                   # Device OAuth login (single command)
 ├── logout                  # Remove stored credentials
+├── usage get               # Show billed organization usage and costs
 ├── search                  # Web search
 ├── decide                  # Answer yes/no, choice, and score questions using web evidence
 ├── extract / fetch         # Extract content from URLs
@@ -141,6 +142,14 @@ short-lived access tokens. The DuckDB, Spark, BigQuery and Snowflake
 integrations send a raw API key, so they need `PARALLEL_API_KEY` or an explicit
 `api_key`. An API key stored by an older release is replaced by an OAuth
 credential on the first API call that still has a valid login.
+
+Organization admins can run `parallel-cli usage get` to see billed usage and costs
+for the last 7 UTC days, including today, with a cost subtotal per API.
+Use `--last 1d`, `--last 1w`, or `--last 1mo` for a relative window
+(`mo` counts calendar months), or specify `--start` (inclusive) and `--end`
+(exclusive) for a custom range. Use `--interval weekly` or `--interval monthly`
+to group periods, or `--json` for the raw [Usage Data API](https://docs.parallel.ai/integrations/usage-api) response.
+Re-run `parallel-cli login` if prompted to grant `usage:read`.
 
 ### 2. Search the Web
 

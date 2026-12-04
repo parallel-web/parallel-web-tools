@@ -1,9 +1,10 @@
-"""Tests for the service API client (apps + OAuth credentials + balance)."""
+"""Tests for the Account Service API client."""
 
 import io
 import json
 import urllib.error
 from contextlib import contextmanager
+from datetime import date
 from email.message import Message
 from unittest import mock
 
@@ -16,6 +17,7 @@ from parallel_web_tools.core.service import (
     create_oauth_credential,
     delete_oauth_credential,
     get_balance,
+    get_usage,
     list_apps,
     provision_cli_oauth_credential,
 )
@@ -350,3 +352,11 @@ class TestAddBalance:
         with _patch_urlopen({"credit_balance_cents": 10}):
             with pytest.raises(ServiceApiError, match="Unexpected /service/v1/balance/add response"):
                 add_balance("at_xyz", amount_cents=100, idempotency_key="test-key-2")
+
+
+class TestGetUsage:
+    def test_forbidden_preserves_status_code(self):
+        with _patch_urlopen(_http_error(403, {"error": "forbidden"})):
+            with pytest.raises(ServiceApiError) as error:
+                get_usage("at_xyz", date(2026, 12, 1), date(2026, 12, 2), "daily")
+        assert error.value.status_code == 403

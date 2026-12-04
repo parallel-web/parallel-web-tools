@@ -474,7 +474,7 @@ def _persist_token_response(resp: TokenResponse) -> None:
         credentials.save(creds)
 
 
-def get_control_api_access_token() -> str:
+def get_control_api_access_token(*, required_scope: str | None = None) -> str:
     """Return a currently-valid control-API access token for the selected org.
 
     Transparently refreshes the access token when it has expired (or is about
@@ -483,18 +483,18 @@ def get_control_api_access_token() -> str:
 
     Raises:
         ReauthenticationRequired: The caller must run ``parallel-cli login``.
-            Reasons: no stored credentials, no control-API tokens for the
+            Reasons: a missing required scope, no stored credentials, no control-API tokens for the
             selected org, ``authorization_expires_at`` in the past, or
             ``refresh_token_expires_at`` in the past.
     """
-    access_token = _fresh_control_access_token()
+    access_token = _fresh_control_access_token(required_scope)
     if access_token is not None:
         return access_token
     client_id = ensure_client_id()
     # The refresh token is single-use: hold the lock, and check again inside
     # it, because another process may have refreshed while this one waited.
     with credentials.lock():
-        access_token = _fresh_control_access_token()
+        access_token = _fresh_control_access_token(required_scope)
         if access_token is not None:
             return access_token
         creds = credentials.load()
@@ -511,7 +511,7 @@ def get_control_api_access_token() -> str:
         return new_tokens.access_token
 
 
-def _fresh_control_access_token() -> str | None:
+def _fresh_control_access_token(required_scope: str | None) -> str | None:
     """Return the stored control-API access token if still valid, else None.
 
     Raises ``ReauthenticationRequired`` when there is nothing to refresh.
@@ -521,6 +521,8 @@ def _fresh_control_access_token() -> str | None:
     if org is None or not org.control_api.access_token:
         raise ReauthenticationRequired("not logged in; run 'parallel-cli login'")
     tokens = org.control_api
+    if required_scope is not None and required_scope not in tokens.access_token_scopes:
+        raise ReauthenticationRequired(f"Missing '{required_scope}' permission; re-run 'parallel-cli login'")
     now = int(time.time())
     if tokens.authorization_expires_at is not None and now >= tokens.authorization_expires_at:
         raise ReauthenticationRequired("authorization grant has expired; run 'parallel-cli login'")
