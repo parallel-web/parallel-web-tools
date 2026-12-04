@@ -36,7 +36,12 @@ def process_duckdb(
         )
 
         # Write output_rows to the target table
-        df = pl.DataFrame(output_rows)  # noqa: F841
+        if output_rows:
+            df = pl.DataFrame(output_rows)  # noqa: F841
+        else:
+            # No run returned a row (every run failed): create the table with its columns and no rows
+            columns = [*InputModel.model_fields, *OutputModel.model_fields, "batch_id", "insertion_timestamp"]
+            df = pl.DataFrame(schema=dict.fromkeys(columns, pl.String))  # noqa: F841
         con.sql(f"CREATE OR REPLACE TABLE {target_quoted} AS SELECT * FROM df")
 
     return None
