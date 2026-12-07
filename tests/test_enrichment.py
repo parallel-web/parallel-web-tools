@@ -1156,3 +1156,37 @@ class TestProcessJson:
 
         with pytest.raises(json.JSONDecodeError):
             process_json(schema)
+
+
+class TestProcessDuckdb:
+    """Tests for the DuckDB processor."""
+
+    def test_creates_empty_table_when_every_run_fails(self, tmp_path, monkeypatch):
+        """Should create the target table with its columns, not crash, when no run returns a row."""
+        import duckdb
+
+        from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+        from parallel_web_tools.processors.duckdb import process_duckdb
+
+        db_file = tmp_path / "test.duckdb"
+        with duckdb.connect(str(db_file)) as con:
+            con.sql("CREATE TABLE companies AS SELECT 'Google' AS company")
+        monkeypatch.setenv("DUCKDB_FILE", str(db_file))
+
+        schema = InputSchema(
+            source="companies",
+            target="enriched",
+            source_type=SourceType.DUCKDB,
+            source_columns=[Column("company", "Company name")],
+            enriched_columns=[Column("ceo", "CEO name")],
+        )
+
+        with mock.patch("parallel_web_tools.processors.duckdb.run_tasks", return_value=[]):
+            result = process_duckdb(schema)
+
+        assert result is None
+        with duckdb.connect(str(db_file)) as con:
+            columns = [row[0] for row in con.sql("DESCRIBE enriched").fetchall()]
+            counts = con.sql("SELECT count(*) FROM enriched").fetchall()
+        assert columns == ["company", "ceo", "batch_id", "insertion_timestamp"]
+        assert counts == [(0,)]
