@@ -19,7 +19,7 @@ if (!fs.existsSync(binaryPath)) {
     "  - The download failed due to network issues\n" +
     "  - Your platform is not supported\n\n" +
     "To fix this, try reinstalling:\n" +
-    "  npm install -g parallel-cli\n\n" +
+    "  npm install -g parallel-web-cli\n\n" +
     "Or download manually from:\n" +
     "  https://github.com/parallel-web/parallel-web-tools/releases"
   );

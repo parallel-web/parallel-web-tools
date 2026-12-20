@@ -5,7 +5,7 @@ npm wrapper for [parallel-cli](https://github.com/parallel-web/parallel-web-tool
 ## Install
 
 ```bash
-npm install -g parallel-cli
+npm install -g parallel-web-cli
 ```
 
 ## Usage

@@ -216,6 +216,7 @@ def account_cases(endpoint: str) -> tuple[Case, ...]:
                 "control_api": {
                     "access_token": CONTROL_TOKEN,
                     "access_token_expires_at": 4102444800,
+                    "access_token_scopes": ["usage:read"],
                 }
             }
         },
@@ -223,6 +224,17 @@ def account_cases(endpoint: str) -> tuple[Case, ...]:
     files = {".config/parallel-web-tools/auth.json": json.dumps(auth_state)}
     balance = {"org_id": org, "credit_balance_cents": 42}
     topped_up = {"org_id": org, "credit_balance_cents": 142}
+    usage = {
+        "usage": [
+            {
+                "start_time": "2026-11-01T00:00:00Z",
+                "end_time": "2026-12-01T00:00:00Z",
+                "line_items": [
+                    {"product": "Search", "quantity": 2, "total_cost_cents": 1.25, "currency": "USD"},
+                ],
+            }
+        ]
+    }
     return (
         login,
         Case(
@@ -245,6 +257,21 @@ def account_cases(endpoint: str) -> tuple[Case, ...]:
                 ),
             ),
             topped_up,
+            files=files,
+        ),
+        Case(
+            "usage get",
+            ("usage", "get", "--last", "1mo", "--interval", "monthly", "--json"),
+            (
+                Exchange(
+                    "GET",
+                    "/service/v1/usage",
+                    usage,
+                    auth=BEARER,
+                    query={"interval": ["monthly"]},
+                ),
+            ),
+            usage,
             files=files,
         ),
     )
@@ -533,6 +560,14 @@ def skills_cases(endpoint: str) -> tuple[Case, ...]:
 
 def cases(endpoint: str) -> tuple[Case, ...]:
     return (
+        Case(
+            "configure-mcp",
+            ("configure-mcp", "claude", "codex"),
+            (),
+            "Already set up (use --force to replace)\n  ↺ Codex",
+            files={".codex/config.toml": '[mcp_servers.parallel]\nurl = "https://example.com/mcp"\n'},
+            output_file=".claude.json",
+        ),
         *web_cases(),
         decide_case(),
         *research_cases(),
