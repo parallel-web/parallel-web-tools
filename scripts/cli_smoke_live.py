@@ -28,7 +28,9 @@ LIVE_CASES = {
 }
 EXCLUDED_FROM_LIVE = {
     "balance get": "Requires a stored OAuth control-API grant; an API key is insufficient (login is excluded).",
+    "usage get": "Requires an org admin's OAuth control-API grant with usage:read.",
     "balance add": "Financial mutation/top-up.",
+    "configure-mcp": "Changes installed agent configuration and can create persistent credentials.",
     "login": "Interactive authentication and credential provisioning.",
     "logout": "Credential deletion.",
     "update": "Changes the installed CLI.",
