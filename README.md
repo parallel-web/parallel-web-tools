@@ -22,7 +22,9 @@ CLI and data enrichment utilities for the [Parallel API](https://docs.parallel.a
 
 ### Try the CLI without a global install
 
-Use `npx` with Node.js or `uvx` with uv. Both commands download and cache the CLI. You can inspect the options without an account.
+Use `npx` or `uvx` to download and cache the CLI. You can inspect the options without an account.
+
+The npm package requires Node.js 18 or later. It supports macOS and Linux on x64 and arm64, plus Windows on x64. On macOS and Linux, the installer also needs `unzip`. The `uvx` command requires uv.
 
 ```bash
 npx --yes parallel-web-cli@latest search --help

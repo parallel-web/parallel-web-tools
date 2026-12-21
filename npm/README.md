@@ -2,6 +2,8 @@
 
 npm wrapper for [parallel-cli](https://github.com/parallel-web/parallel-web-tools) — the CLI for the Parallel API.
 
+The npm package requires Node.js 18 or later. It supports macOS and Linux on x64 and arm64, plus Windows on x64. On macOS and Linux, the installer also needs `unzip`.
+
 ## Try it without a global install
 
 ```bash
