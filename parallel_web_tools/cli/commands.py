@@ -2122,6 +2122,8 @@ def enrich_run(
             if not output_json:
                 console.print("\n[bold green]Enrichment complete![/bold green]")
 
+    except TimeoutError as e:
+        _handle_error(e, output_json=output_json, exit_code=EXIT_TIMEOUT, prefix="Timeout")
     except FileNotFoundError as e:
         _handle_error(e, output_json=output_json, exit_code=EXIT_BAD_INPUT)
     except (click.BadParameter, click.UsageError) as e:
