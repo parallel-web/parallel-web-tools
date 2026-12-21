@@ -483,9 +483,13 @@ class TestEnrichRunCommand:
         if output_json:
             error = json.loads(result.stdout)["error"]
             assert error["type"] == "TimeoutError"
-            assert "tgrp_test" in error["message"]
+            message = error["message"]
         else:
-            assert "parallel-cli enrich poll tgrp_test" in result.output
+            message = result.output
+
+        message = " ".join(message.split())
+        assert "Polling won't update the original target" in message
+        assert "parallel-cli enrich poll tgrp_test --output tgrp_test.json" in message
 
     def test_enrich_run_help(self, runner):
         """Should show enrich run help."""

@@ -264,7 +264,26 @@ All functions may raise standard Python exceptions:
 - `NotImplementedError`: Unsupported source type
 - `ParseError`: Schema parsing failed
 
-**Example with error handling:**
+### Enrichment timeouts
+
+If the polling deadline expires, `run_tasks()` now raises `TimeoutError` instead of
+returning partial results. The default timeout is one hour. Both `run_enrichment()`
+and `run_enrichment_from_dict()` propagate the exception and leave the target
+unchanged.
+
+The task group continues running. Use the group ID from the exception to save
+the raw results to a separate file without submitting the same work again.
+
+```bash
+parallel-cli enrich poll tgrp_example --output tgrp_example.json
+```
+
+Polling saves JSON with each run's input and output or error. It doesn't write
+the enriched rows to the original file or table. Choose a new filename because
+`--output` overwrites an existing file.
+
+### Example with error handling
+
 ```python
 from parallel_web_tools import run_enrichment, ParseError
 
@@ -274,6 +293,8 @@ except FileNotFoundError:
     print("Config file not found")
 except ParseError as e:
     print(f"Invalid configuration: {e}")
+except TimeoutError as e:
+    print(e)  # Includes the task group ID and the command to fetch results.
 except Exception as e:
     print(f"Enrichment failed: {e}")
 ```
