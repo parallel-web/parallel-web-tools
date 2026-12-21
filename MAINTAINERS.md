@@ -125,6 +125,29 @@ parallel-cli --version
 
 Note: Linux arm64 is not supported (no GitHub-hosted ARM64 runners available).
 
+### macOS release signing
+
+Configure these GitHub Actions settings before merging the signing workflow. Both
+Mac builds require them, including release candidates. If either build fails, the
+workflow stops before it publishes binaries, checksums, npm, or Homebrew updates.
+The separate PyPI workflow can still run.
+
+| Setting | Kind | Value |
+| --- | --- | --- |
+| `APPLE_TEAM_ID` | Variable | Apple Developer team ID for the signing certificate |
+| `MACOS_CERTIFICATE_BASE64` | Secret | Base64 of a Developer ID Application .p12 export including its private key |
+| `MACOS_CERTIFICATE_PASSWORD` | Secret | Password for that export |
+| `APPLE_API_KEY_BASE64` | Secret | Base64 of the App Store Connect team API key (.p8) for notarization |
+| `APPLE_API_KEY_ID` | Secret | Key ID for the .p8 file |
+| `APPLE_API_ISSUER_ID` | Secret | Issuer ID for the same team key |
+
+Use a release candidate to check the first signed build. Each Mac uploads its
+signed ZIP only after Apple accepts it. A fresh runner for each architecture
+downloads the artifact, checks its checksum, verifies the signing team and
+notarization ticket online, and runs `parallel-cli --version`. Keep the submitted
+ZIP unchanged. Apple doesn't support stapling a ticket to a ZIP or a standalone
+executable.
+
 ### Binary Size
 
 Expect ~35-50 MB per platform archive (zip). The standalone CLI uses PyInstaller onedir mode
