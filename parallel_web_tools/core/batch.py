@@ -425,8 +425,10 @@ def run_tasks(
     else:
         # Processors write returned rows to the target, even if the group is still active.
         raise TimeoutError(
-            f"Task group {taskgroup_id} timed out after {timeout} seconds. "
-            f"Resume with 'parallel-cli enrich poll {taskgroup_id}'."
+            f"Timed out waiting for task group {taskgroup_id} after {timeout} seconds. "
+            "The group continues running. Polling won't update the original target. "
+            "Run this command to save the raw results to a separate JSON file.\n"
+            f"parallel-cli enrich poll {taskgroup_id} --output {taskgroup_id}.json"
         )
 
     # Get results using SDK's streaming (handles SSE properly)
