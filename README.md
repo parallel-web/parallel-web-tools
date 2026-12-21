@@ -20,7 +20,16 @@ CLI and data enrichment utilities for the [Parallel API](https://docs.parallel.a
 
 ## Installation
 
-Requires **Python 3.10+**.
+### Try the CLI without a global install
+
+Use `npx` with Node.js or `uvx` with uv. Both commands download and cache the CLI. You can inspect the options without an account.
+
+```bash
+npx --yes parallel-web-cli@latest search --help
+uvx --python 3.12 --from parallel-web-tools parallel-cli extract --help
+```
+
+The Python package is `parallel-web-tools` and its executable is `parallel-cli`. Set `PARALLEL_API_KEY` to run a search or fetch a page.
 
 ### Standalone CLI (Recommended)
 
@@ -48,7 +57,7 @@ This downloads the pre-built binary for your platform. No Python or Go required.
 
 ### Python Package
 
-For programmatic usage or additional features:
+Requires Python 3.10 or later.
 
 ```bash
 # Minimal CLI (search, extract, enrich with CLI args)

@@ -2,6 +2,14 @@
 
 npm wrapper for [parallel-cli](https://github.com/parallel-web/parallel-web-tools) — the CLI for the Parallel API.
 
+## Try it without a global install
+
+```bash
+npx --yes parallel-web-cli@latest search --help
+```
+
+Set `PARALLEL_API_KEY` to run a search.
+
 ## Install
 
 ```bash
