@@ -441,6 +441,52 @@ class TestEnrichGroup:
 class TestEnrichRunCommand:
     """Tests for the enrich run command."""
 
+    @pytest.mark.parametrize("output_json", [False, True])
+    def test_timeout_preserves_target_and_reports_group(self, runner, tmp_path, output_json):
+        target = tmp_path / "results.csv"
+        target.write_bytes(b"previous results\n")
+        args = [
+            "enrich",
+            "run",
+            "--data",
+            json.dumps([{"company": "A"}, {"company": "B"}]),
+            "--target",
+            str(target),
+            "--enriched-columns",
+            json.dumps([{"name": "ceo", "type": "str", "description": "CEO name"}]),
+        ]
+        if output_json:
+            args.append("--json")
+
+        # The group is still active when the wait budget expires. One row is already available.
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_test"}),
+            mock.patch("parallel_web_tools.core.batch.create_client") as client,
+            mock.patch("parallel_web_tools.core.batch.time") as clock,
+        ):
+            clock.time.side_effect = [0, 0, 3601]
+            group = client.return_value.task_group
+            group.retrieve.return_value.status.is_active = True
+            group.get_runs.return_value = [
+                mock.Mock(
+                    type="task_run.state",
+                    input=mock.Mock(input={"company": "A"}),
+                    output=mock.Mock(content={"ceo": "Jane"}),
+                )
+            ]
+            result = runner.invoke(main, args)
+
+        assert target.read_bytes() == b"previous results\n"
+        group.retrieve.assert_called_once_with("tgrp_test")
+        group.get_runs.assert_not_called()
+        assert result.exit_code == EXIT_TIMEOUT
+        if output_json:
+            error = json.loads(result.stdout)["error"]
+            assert error["type"] == "TimeoutError"
+            assert "tgrp_test" in error["message"]
+        else:
+            assert "parallel-cli enrich poll tgrp_test" in result.output
+
     def test_enrich_run_help(self, runner):
         """Should show enrich run help."""
         result = runner.invoke(main, ["enrich", "run", "--help"])

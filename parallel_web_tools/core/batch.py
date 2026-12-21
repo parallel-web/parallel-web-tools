@@ -394,6 +394,9 @@ def run_tasks(
     Args:
         timeout: Max seconds to wait for completion (default: 3600 = 1 hour).
         previous_interaction_id: Interaction ID from a previous task to reuse as context.
+
+    Raises:
+        TimeoutError: If polling expires before the group finishes. The remote group is not cancelled.
     """
     logger = logging.getLogger(__name__)
 
@@ -420,7 +423,11 @@ def run_tasks(
 
         time.sleep(2)
     else:
-        logger.warning(f"Timed out after {timeout}s waiting for task group {taskgroup_id}")
+        # Processors write returned rows to the target, even if the group is still active.
+        raise TimeoutError(
+            f"Task group {taskgroup_id} timed out after {timeout} seconds. "
+            f"Resume with 'parallel-cli enrich poll {taskgroup_id}'."
+        )
 
     # Get results using SDK's streaming (handles SSE properly)
     results = []
