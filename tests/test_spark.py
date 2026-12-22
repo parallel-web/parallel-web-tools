@@ -511,3 +511,160 @@ class TestIntegration:
         assert json.loads(result[0])["ceo_name"] == "Success"
         assert "error" in json.loads(result[1])
         assert json.loads(result[2])["ceo_name"] == "Success"
+
+
+class _FakeRow(tuple):
+    """Minimal Spark Row stand-in: iterable and supports asDict()."""
+
+    _values: dict
+
+    def __new__(cls, values: dict, schema):
+        names = [f.name for f in schema.fields]
+        obj = super().__new__(cls, (values[name] for name in names))
+        obj._values = dict(values)
+        return obj
+
+    def asDict(self):
+        return dict(self._values)
+
+
+class TestEnrichStreamingBatch:
+    """Tests for enrich_streaming_batch row-to-result mapping."""
+
+    def _run_enrich_streaming_batch(
+        self, schema, rows, enriched_results, output_column_name="enriched_data", num_runs=None
+    ):
+        import parallel_web_tools.integrations.spark.streaming as streaming
+
+        class DummyEventRun:
+            def __init__(self, run_id):
+                self.run_id = run_id
+                self.error = None
+
+        class DummyOutput:
+            def __init__(self, content):
+                self.content = content
+
+        class DummyEvent:
+            def __init__(self, run_id, content):
+                self.type = "task_run.state"
+                self.run = DummyEventRun(run_id)
+                self.output = DummyOutput(content)
+
+        run_count = num_runs if num_runs is not None else len(enriched_results)
+
+        class DummyStatus:
+            task_run_status_counts = {"completed": run_count}
+            is_active = False
+            num_task_runs = run_count
+
+        class DummyStatusWrapper:
+            status = DummyStatus()
+
+        class DummyTaskGroup:
+            def create(self):
+                return mock.Mock(task_group_id="tgrp_test")
+
+            def add_runs(self, *args, **kwargs):
+                return mock.Mock(run_ids=[f"run_{i}" for i in range(run_count)])
+
+            def retrieve(self, *args, **kwargs):
+                return DummyStatusWrapper()
+
+            def get_runs(self, *args, **kwargs):
+                for i, result in enumerate(enriched_results):
+                    yield DummyEvent(f"run_{i}", result)
+
+        class DummyClient:
+            def __init__(self, *args, **kwargs):
+                self.task_group = DummyTaskGroup()
+
+        batch_df = mock.MagicMock()
+        batch_df.schema = schema
+        report_schema = type(
+            "Report",
+            (),
+            {
+                "fieldNames": lambda self: [f.name for f in schema.fields],
+                "fields": list(schema.fields),
+            },
+        )()
+        batch_df.schema = report_schema
+        batch_df.collect.return_value = [_FakeRow(row, schema) for row in rows]
+        result_df = object()
+        batch_df.sparkSession.createDataFrame.return_value = result_df
+
+        with (
+            mock.patch.object(streaming, "resolve_api_key", lambda key: "test-key"),
+            mock.patch("parallel.Parallel", DummyClient),
+            mock.patch.object(streaming.time, "sleep", lambda seconds: None),
+        ):
+            returned = streaming.enrich_streaming_batch(
+                batch_df,
+                input_columns={"company_name": "company"},
+                output_columns=["CEO name"],
+                output_column_name=output_column_name,
+            )
+
+        assert returned is result_df
+        call = batch_df.sparkSession.createDataFrame.call_args
+        return list(call.args[0]), call.kwargs["schema"]
+
+    def test_maps_results_to_all_rows_in_order(self):
+        """Every collected row should get its own result, even across partitions.
+
+        monotonically_increasing_id() encodes the partition id, so the old
+        index-based lookup returned "Index not found" for most rows.
+        """
+        from pyspark.sql.types import StringType, StructField, StructType
+
+        schema = StructType([StructField("company", StringType()), StructField("id", StringType())])
+        rows = [
+            {"company": "A", "id": "1"},
+            {"company": "B", "id": "2"},
+            {"company": "C", "id": "3"},
+        ]
+        results = [
+            {"ceo_name": "CEO A"},
+            {"ceo_name": "CEO B"},
+            {"ceo_name": "CEO C"},
+        ]
+
+        rows_out, result_schema = self._run_enrich_streaming_batch(schema, rows, results)
+
+        assert [row[0] for row in rows_out] == ["A", "B", "C"]
+        assert [row[1] for row in rows_out] == ["1", "2", "3"]
+        assert [json.loads(row[2])["ceo_name"] for row in rows_out] == ["CEO A", "CEO B", "CEO C"]
+        assert [field.name for field in result_schema.fields] == ["company", "id", "enriched_data"]
+
+    def test_preserves_missing_result_per_row(self):
+        """A missing API result should only affect its own row."""
+        from pyspark.sql.types import StringType, StructField, StructType
+
+        schema = StructType([StructField("company", StringType())])
+        rows = [{"company": "A"}, {"company": "B"}]
+
+        # Two runs were created, but only the first one returned an event.
+        rows_out, _ = self._run_enrich_streaming_batch(schema, rows, [{"ceo_name": "CEO A"}], num_runs=2)
+
+        assert json.loads(rows_out[0][1])["ceo_name"] == "CEO A"
+        assert rows_out[1][1] == json.dumps({"error": "No result"})
+
+    def test_replaces_existing_output_column(self):
+        """An existing output column should be replaced in place, not duplicated."""
+        from pyspark.sql.types import StringType, StructField, StructType
+
+        schema = StructType(
+            [
+                StructField("enriched_data", StringType()),
+                StructField("company", StringType()),
+            ]
+        )
+        rows = [{"enriched_data": "stale", "company": "A"}]
+
+        rows_out, result_schema = self._run_enrich_streaming_batch(
+            schema, rows, [{"ceo_name": "CEO A"}], output_column_name="enriched_data"
+        )
+
+        assert rows_out == [('{"ceo_name": "CEO A"}', "A")]
+        assert [field.name for field in result_schema.fields] == ["enriched_data", "company"]
