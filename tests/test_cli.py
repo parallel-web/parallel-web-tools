@@ -491,6 +491,112 @@ class TestEnrichRunCommand:
         assert "Polling won't update the original target" in message
         assert "parallel-cli enrich poll tgrp_test --output tgrp_test.json" in message
 
+    @pytest.mark.parametrize("command", ["run", "poll"])
+    @pytest.mark.parametrize("run_ids", [["a"], ["a", "a"], []], ids=["short", "duplicate", "empty"])
+    def test_incomplete_stream_preserves_target(self, runner, tmp_path, command, run_ids):
+        target = tmp_path / ("results.csv" if command == "run" else "results.json")
+        target.write_bytes(b"previous results\n")
+        args = ["enrich", command, "--json"]
+        if command == "run":
+            args.extend(
+                [
+                    "--data",
+                    json.dumps([{"company": "A"}, {"company": "B"}]),
+                    "--target",
+                    str(target),
+                    "--enriched-columns",
+                    json.dumps([{"name": "ceo", "type": "str", "description": "CEO name"}]),
+                ]
+            )
+        else:
+            args.extend(["tgrp_test", "--output", str(target)])
+
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_test"}),
+            mock.patch("parallel_web_tools.core.batch.create_client") as client,
+        ):
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = mock.Mock(
+                is_active=False, num_task_runs=2, task_run_status_counts={"completed": 2}
+            )
+            group.get_runs.return_value = [
+                mock.Mock(
+                    type="task_run.state",
+                    run=mock.Mock(run_id=run_id, status="completed"),
+                    input=mock.Mock(input={"company": "A"}),
+                    output=mock.Mock(content={"ceo": "Jane"}),
+                )
+                for run_id in run_ids
+            ]
+            result = runner.invoke(main, args)
+
+        assert target.read_bytes() == b"previous results\n"
+        assert result.exit_code == EXIT_API_ERROR
+        message = json.loads(result.stdout)["error"]["message"]
+        assert f"{len(set(run_ids))} of 2" in message
+        assert "parallel-cli enrich poll tgrp_test" in message
+
+    @pytest.mark.parametrize(
+        ("status", "content", "reason"),
+        [
+            ("failed", None, "1 unsuccessful"),
+            ("cancelled", None, "1 unsuccessful"),
+            ("completed", None, "1 missing output"),
+            ("completed", {"ceo": {"private": "sensitive-value"}}, "1 invalid"),
+        ],
+    )
+    def test_unusable_run_preserves_json_target(self, runner, tmp_path, status, content, reason, caplog):
+        source = tmp_path / "companies.json"
+        source.write_text('[{"company":"A"},{"company":"B"}]')
+        target = tmp_path / "results.json"
+        target.write_bytes(b'[{"previous":true}]')
+        args = [
+            "enrich",
+            "run",
+            "--json",
+            "--source-type",
+            "json",
+            "--source",
+            str(source),
+            "--target",
+            str(target),
+            "--source-columns",
+            '[{"name":"company","description":"Company"}]',
+            "--enriched-columns",
+            '[{"name":"ceo","description":"CEO name"}]',
+        ]
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_test"}),
+            mock.patch("parallel_web_tools.core.batch.create_client") as client,
+        ):
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = mock.Mock(
+                is_active=False,
+                num_task_runs=2,
+                task_run_status_counts={"completed": 2} if status == "completed" else {"completed": 1, status: 1},
+            )
+            group.get_runs.return_value = [
+                mock.Mock(
+                    type="task_run.state",
+                    run=mock.Mock(run_id="a", status="completed"),
+                    input=mock.Mock(input={"company": "A"}),
+                    output=mock.Mock(content={"ceo": "Jane"}),
+                ),
+                mock.Mock(
+                    type="task_run.state",
+                    run=mock.Mock(run_id="b", status=status),
+                    input=mock.Mock(input={"company": "B"}),
+                    output=mock.Mock(content=content) if content else None,
+                ),
+            ]
+            result = runner.invoke(main, args)
+        assert target.read_bytes() == b'[{"previous":true}]'
+        assert result.exit_code == EXIT_API_ERROR
+        message = json.loads(result.stdout)["error"]["message"]
+        assert "1 of 2" in message and reason in message
+        assert "parallel-cli enrich poll tgrp_test --output tgrp_test.json" in message
+        assert "sensitive-value" not in result.output + caplog.text
+
     def test_enrich_run_help(self, runner):
         """Should show enrich run help."""
         result = runner.invoke(main, ["enrich", "run", "--help"])
