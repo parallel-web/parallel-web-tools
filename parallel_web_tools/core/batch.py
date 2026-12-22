@@ -6,9 +6,13 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from typing import Any
+
+from parallel import Parallel
+from parallel.types import ErrorEvent, TaskRunEvent
+from pydantic import ValidationError
 
 from parallel_web_tools.core.auth import create_client
 from parallel_web_tools.core.user_agent import ClientSource
@@ -311,6 +315,27 @@ def get_task_group_status(
     }
 
 
+def _iter_group_runs(client: Parallel, taskgroup_id: str, expected: int) -> Iterator[TaskRunEvent]:
+    """Check stream completeness before callers return rows to output writers."""
+    seen: set[str] = set()
+    for event in client.task_group.get_runs(taskgroup_id, include_input=True, include_output=True):
+        if isinstance(event, ErrorEvent):
+            raise RuntimeError(
+                f"Error reading task group {taskgroup_id}. Retry with parallel-cli enrich poll {taskgroup_id}"
+            )
+        if event.type != "task_run.state" or event.run.run_id in seen:
+            continue
+        # Failed and cancelled runs also count, even when they have no output.
+        seen.add(event.run.run_id)
+        yield event
+
+    if len(seen) != expected:
+        raise RuntimeError(
+            f"Received {len(seen)} of {expected} distinct runs for task group {taskgroup_id}. "
+            f"Retrieve the results without resubmitting. Run parallel-cli enrich poll {taskgroup_id}"
+        )
+
+
 def poll_task_group(
     taskgroup_id: str,
     api_key: str | None = None,
@@ -334,6 +359,7 @@ def poll_task_group(
 
     Raises:
         TimeoutError: If the task group doesn't complete within timeout.
+        RuntimeError: If the result stream is incomplete.
     """
     client = create_client(api_key, source)
     logger = logging.getLogger(__name__)
@@ -360,21 +386,17 @@ def poll_task_group(
 
     # Collect results
     results = []
-    runs_stream = client.task_group.get_runs(taskgroup_id, include_input=True, include_output=True)
-
-    for event in runs_stream:
-        if event.type == "task_run.state":
-            result: dict[str, Any] = {}
-            if event.input and hasattr(event.input, "input"):
-                result["input"] = event.input.input
-            if content := getattr(event.output, "content", None):
-                result["output"] = _parse_content(content)
-            elif event.run.error:
-                result["error"] = str(event.run.error)
-            else:
-                result["error"] = "No result"
-            results.append(result)
-
+    for event in _iter_group_runs(client, taskgroup_id, total):
+        result: dict[str, Any] = {}
+        if event.input and hasattr(event.input, "input"):
+            result["input"] = event.input.input
+        if (content := getattr(event.output, "content", None)) is not None:
+            result["output"] = _parse_content(content)
+        elif event.run.error:
+            result["error"] = str(event.run.error)
+        else:
+            result["error"] = "No result"
+        results.append(result)
     return results
 
 
@@ -389,7 +411,7 @@ def run_tasks(
 ) -> list[Any]:
     """Run batch tasks using Pydantic models for schema.
 
-    Uses the Parallel SDK's task group API with proper SSE handling.
+    Return one validated row per input. Use poll_task_group to inspect individual failures.
 
     Args:
         timeout: Max seconds to wait for completion (default: 3600 = 1 hour).
@@ -397,6 +419,7 @@ def run_tasks(
 
     Raises:
         TimeoutError: If polling expires before the group finishes. The remote group is not cancelled.
+        RuntimeError: If the stream is incomplete or any input lacks a validated result.
     """
     logger = logging.getLogger(__name__)
 
@@ -431,26 +454,39 @@ def run_tasks(
             f"parallel-cli enrich poll {taskgroup_id} --output {taskgroup_id}.json"
         )
 
-    # Get results using SDK's streaming (handles SSE properly)
+    # Processors replace their targets with the returned rows, so never return a subset.
     results = []
-    runs_stream = client.task_group.get_runs(taskgroup_id, include_input=True, include_output=True)
+    unsuccessful = missing = invalid = 0
+    for event in _iter_group_runs(client, taskgroup_id, status.status.num_task_runs):
+        if event.run.status != "completed":
+            unsuccessful += 1
+            continue
+        if (content := getattr(event.output, "content", None)) is None:
+            missing += 1
+            continue
+        try:
+            input_val = InputModel.model_validate(event.input.input if event.input else {})
+            output_val = OutputModel.model_validate(_parse_content(content))
+        except ValidationError:
+            # Validation errors may include private input or output values.
+            invalid += 1
+            continue
+        results.append(
+            {
+                **input_val.model_dump(),
+                **output_val.model_dump(),
+                "batch_id": batch_id,
+                "insertion_timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
 
-    for event in runs_stream:
-        if event.type == "task_run.state" and event.output:
-            try:
-                input_val = InputModel.model_validate(event.input.input if event.input else {})
-                content = _parse_content(event.output.content)
-                output_val = OutputModel.model_validate(content)
-                results.append(
-                    {
-                        **input_val.model_dump(),
-                        **output_val.model_dump(),
-                        "batch_id": batch_id,
-                        "insertion_timestamp": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-            except Exception as e:
-                logger.warning(f"Failed to parse result: {e}")
+    if unsuccessful or missing or invalid or len(results) != len(input_data):
+        raise RuntimeError(
+            f"Task group {taskgroup_id} returned {len(results)} of {len(input_data)} expected rows "
+            f"({unsuccessful} unsuccessful, {missing} missing output, {invalid} invalid). "
+            "No results were written. Save raw results and errors to a separate file without resubmitting.\n"
+            f"parallel-cli enrich poll {taskgroup_id} --output {taskgroup_id}.json"
+        )
 
     logger.info(f"Successfully processed {len(results)} entities.")
     return results

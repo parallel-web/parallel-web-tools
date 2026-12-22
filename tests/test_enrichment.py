@@ -782,8 +782,91 @@ class TestEnrichSingle:
             assert call_kwargs.get("include_basis") is True
 
 
+class TestExistingEnrichmentTargets:
+    @pytest.fixture
+    def failed_group(self):
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_failed"}),
+            mock.patch("parallel_web_tools.core.batch.create_client") as client,
+        ):
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = SimpleNamespace(
+                is_active=False, num_task_runs=1, task_run_status_counts={"failed": 1}
+            )
+            group.get_runs.return_value = [
+                SimpleNamespace(type="task_run.state", run=SimpleNamespace(run_id="a", status="failed"), output=None)
+            ]
+            yield
+
+    def test_all_failed_preserves_csv(self, tmp_path, failed_group):
+        from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+        from parallel_web_tools.processors.csv import process_csv
+
+        source = tmp_path / "input.csv"
+        source.write_text("company\nExample\n")
+        target = tmp_path / "results.csv"
+        target.write_bytes(b"company,ceo\r\nPrevious,Jane\r\n")
+        schema = InputSchema(
+            str(source), str(target), SourceType.CSV, [Column("company", "Company")], [Column("ceo", "CEO")]
+        )
+        with pytest.raises(RuntimeError, match="1 unsuccessful"):
+            process_csv(schema)
+        assert target.read_bytes() == b"company,ceo\r\nPrevious,Jane\r\n"
+
+    def test_all_failed_preserves_duckdb(self, tmp_path, monkeypatch, failed_group):
+        duckdb = pytest.importorskip("duckdb")
+        from parallel_web_tools.core.schema import Column, InputSchema, SourceType
+        from parallel_web_tools.processors.duckdb import process_duckdb
+
+        db = str(tmp_path / "data.duckdb")
+        monkeypatch.setenv("DUCKDB_FILE", db)
+        with duckdb.connect(db) as con:
+            con.sql("CREATE TABLE companies AS SELECT 'Example' AS company")
+            con.sql("CREATE TABLE enriched AS SELECT 'Previous' AS company, 'Jane' AS ceo")
+        schema = InputSchema(
+            "companies", "enriched", SourceType.DUCKDB, [Column("company", "Company")], [Column("ceo", "CEO")]
+        )
+        with pytest.raises(RuntimeError, match="1 unsuccessful"):
+            process_duckdb(schema)
+        with duckdb.connect(db) as con:
+            assert con.sql("SELECT * FROM enriched").fetchall() == [("Previous", "Jane")]
+
+
 class TestRunTasks:
     """Tests for run_tasks function with Parallel SDK."""
+
+    @pytest.mark.parametrize(
+        ("outputs", "expected"),
+        [
+            ([{"name": "A"}], "1 of 2 expected rows"),
+            ([{}, {}], "2 invalid"),
+        ],
+        ids=["fewer runs than inputs", "all outputs invalid"],
+    )
+    def test_never_returns_partial_rows(self, outputs, expected):
+        from pydantic import BaseModel
+
+        class Row(BaseModel):
+            name: str
+
+        rows = [{"name": "A"}, {"name": "B"}]
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_test"}),
+            mock.patch("parallel_web_tools.core.batch.create_client") as client,
+        ):
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = mock.Mock(is_active=False, num_task_runs=len(outputs))
+            group.get_runs.return_value = [
+                mock.Mock(
+                    type="task_run.state",
+                    run=mock.Mock(run_id=str(i), status="completed"),
+                    input=mock.Mock(input=rows[i]),
+                    output=mock.Mock(content=output),
+                )
+                for i, output in enumerate(outputs)
+            ]
+            with pytest.raises(RuntimeError, match=expected):
+                run_tasks(rows, Row, Row)
 
     def test_run_tasks_basic(self):
         """Should process batch tasks using the Parallel SDK and return results."""
@@ -806,17 +889,19 @@ class TestRunTasks:
 
         # Mock retrieve (status check) - return completed immediately
         mock_client.task_group.retrieve.return_value = mock.MagicMock(
-            status=mock.MagicMock(is_active=False, task_run_status_counts={"completed": 2})
+            status=mock.MagicMock(is_active=False, num_task_runs=2, task_run_status_counts={"completed": 2})
         )
 
         # Mock get_runs (streaming results)
         mock_event1 = mock.MagicMock(
             type="task_run.state",
+            run=mock.Mock(run_id="run_1", status="completed"),
             input=mock.MagicMock(input={"company": "Anthropic"}),
             output=mock.MagicMock(content={"ceo": "Dario Amodei"}),
         )
         mock_event2 = mock.MagicMock(
             type="task_run.state",
+            run=mock.Mock(run_id="run_2", status="completed"),
             input=mock.MagicMock(input={"company": "OpenAI"}),
             output=mock.MagicMock(content={"ceo": "Sam Altman"}),
         )
@@ -964,7 +1049,8 @@ class TestPollTaskGroup:
             input=SimpleNamespace(input={"company": "B"}),
             output=SimpleNamespace(content={"ceo": "CEO B"}),
         )
-        mock_client.task_group.get_runs.return_value = [event_1, event_2]
+        # Replaying one event must not duplicate its row.
+        mock_client.task_group.get_runs.return_value = [event_1, event_1, event_2]
 
         with mock.patch("parallel_web_tools.core.batch.create_client", return_value=mock_client):
             with mock.patch("parallel_web_tools.core.batch.time.sleep"):
@@ -992,6 +1078,37 @@ class TestPollTaskGroup:
                     with pytest.raises(TimeoutError, match="timed out"):
                         poll_task_group("tgrp_timeout", timeout=1)
 
+    def test_poll_preserves_empty_output_for_inspection(self):
+        with mock.patch("parallel_web_tools.core.batch.create_client") as client:
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = mock.Mock(
+                is_active=False, num_task_runs=1, task_run_status_counts={"completed": 1}
+            )
+            group.get_runs.return_value = [
+                mock.Mock(
+                    type="task_run.state",
+                    run=mock.Mock(run_id="a", error=None),
+                    input=None,
+                    output=mock.Mock(content={}),
+                )
+            ]
+            assert poll_task_group("tgrp_empty") == [{"output": {}}]
+
+    def test_stream_error_after_last_run_is_not_success(self):
+        from parallel.types import ErrorEvent
+
+        with mock.patch("parallel_web_tools.core.batch.create_client") as client:
+            group = client.return_value.task_group
+            group.retrieve.return_value.status = mock.Mock(
+                is_active=False, num_task_runs=1, task_run_status_counts={"completed": 1}
+            )
+            group.get_runs.return_value = [
+                mock.Mock(type="task_run.state", run=mock.Mock(run_id="run_1")),
+                ErrorEvent.model_construct(type="error"),
+            ]
+            with pytest.raises(RuntimeError, match="parallel-cli enrich poll tgrp_error"):
+                poll_task_group("tgrp_error")
+
     def test_calls_on_progress(self):
         """Should call on_progress callback with counts."""
         mock_client = mock.MagicMock()
@@ -1000,7 +1117,12 @@ class TestPollTaskGroup:
         done_status.status.is_active = False
         done_status.status.num_task_runs = 3
         mock_client.task_group.retrieve.return_value = done_status
-        mock_client.task_group.get_runs.return_value = []
+        mock_client.task_group.get_runs.return_value = [
+            SimpleNamespace(
+                type="task_run.state", run=SimpleNamespace(run_id=str(i), error=None), input=None, output=None
+            )
+            for i in range(3)
+        ]
 
         progress_calls = []
 

@@ -214,6 +214,14 @@ parallel-cli enrich run \
     --enriched-columns '[{"name": "ceo", "description": "CEO name"}]'
 ```
 
+If a run fails, returns invalid data, or the result stream ends early, `enrich run` exits with code 4 before writing the target. To inspect individual results and errors without submitting another batch, use the group ID from the error and choose a separate, unused file.
+
+```bash
+parallel-cli enrich poll tgrp_example --output raw-results.json
+```
+
+Polling returns raw records, including failed runs. It does not rebuild the original target or validate records against your enrichment schema.
+
 ### 5. Deploy to Cloud Systems
 
 ```bash
