@@ -37,9 +37,8 @@ from collections.abc import Callable
 from typing import Any
 
 from pyspark.sql import DataFrame
-from pyspark.sql.functions import col
 from pyspark.sql.functions import udf as spark_udf
-from pyspark.sql.types import StringType
+from pyspark.sql.types import StringType, StructField, StructType
 
 from parallel_web_tools.core import build_output_schema
 from parallel_web_tools.core.auth import resolve_api_key
@@ -276,25 +275,30 @@ def enrich_streaming_batch(
             result = results_by_id.get(run_id, json.dumps({"error": "No result"}))
             enriched_results.append(result)
 
-        # Create a UDF to add enriched data to each row
-        # We'll create a dictionary mapping row index to enriched data
-        enrichment_lookup = {i: result for i, result in enumerate(enriched_results)}
+        # Attach results to the collected rows in collect() order. Do not use
+        # monotonically_increasing_id() as a row index: its values encode the
+        # partition id and are not consecutive across partitions, so most rows
+        # would miss the 0..n-1 lookup and receive "Index not found".
+        field_names = batch_df.schema.fieldNames()
+        output_index = field_names.index(output_column_name) if output_column_name in field_names else None
+        result_fields = list(batch_df.schema.fields)
+        if output_index is None:
+            result_fields.append(StructField(output_column_name, StringType()))
+        else:
+            result_fields[output_index] = StructField(output_column_name, StringType())
+        result_schema = StructType(result_fields)
 
-        def get_enrichment(idx: int) -> str:
-            return enrichment_lookup.get(idx, json.dumps({"error": "Index not found"}))
+        result_rows = []
+        for i, row in enumerate(rows):
+            result = enriched_results[i] if i < len(enriched_results) else json.dumps({"error": "Index not found"})
+            values = tuple(row)
+            if output_index is None:
+                values = (*values, result)
+            else:
+                values = (*values[:output_index], result, *values[output_index + 1 :])
+            result_rows.append(values)
 
-        # Add monotonically increasing ID to track row order
-        from pyspark.sql.functions import monotonically_increasing_id
-
-        df_with_id = batch_df.withColumn("__row_id", monotonically_increasing_id())
-
-        # Register the enrichment UDF
-        enrichment_udf = spark_udf(get_enrichment, StringType())
-
-        # Add enriched column and drop temporary ID
-        result_df = df_with_id.withColumn(output_column_name, enrichment_udf(col("__row_id"))).drop("__row_id")
-
-        return result_df
+        return batch_df.sparkSession.createDataFrame(result_rows, schema=result_schema)
 
     except Exception as e:
         # On error, return original DataFrame with error in enrichment column
