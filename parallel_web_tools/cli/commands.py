@@ -469,7 +469,11 @@ def suggest_from_intent(
 
     suggest_body: dict[str, Any] = {"user_intent": full_intent}
 
-    data = client.post("/v1beta/tasks/suggest", cast_to=dict[str, Any], body=suggest_body, options={"timeout": 60})
+    # On Python 3.10 the SDK passes dict[str, Any] to issubclass(), which raises TypeError.
+    # Request decoded JSON and keep the parameterized type for static checking only.
+    data = cast(
+        dict[str, Any], client.post("/v1beta/tasks/suggest", cast_to=object, body=suggest_body, options={"timeout": 60})
+    )
 
     output_schema = data.get("output_schema", {})
     properties = output_schema.get("properties", {})
@@ -485,11 +489,14 @@ def suggest_from_intent(
         input_schema = data.get("input_schema", {"type": "object", "properties": {}})
         task_spec = {"input_schema": input_schema, "output_schema": output_schema}
 
-        processor_data = client.post(
-            "/v1beta/tasks/suggest-processor",
-            cast_to=dict[str, Any],
-            body={"task_spec": task_spec},
-            options={"timeout": 60},
+        processor_data = cast(
+            dict[str, Any],
+            client.post(
+                "/v1beta/tasks/suggest-processor",
+                cast_to=object,
+                body={"task_spec": task_spec},
+                options={"timeout": 60},
+            ),
         )
         recommended = processor_data.get("recommended_processors", [])
         if recommended:
