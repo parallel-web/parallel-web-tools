@@ -3390,3 +3390,95 @@ class TestBalanceAddCommand:
 
         assert result.exit_code == EXIT_API_ERROR
         assert "Balance API error" in result.output
+
+
+class TestEnrichDryRunRowCount:
+    """Tests for row counting in ``enrich run --dry-run`` (#171)."""
+
+    SOURCE_COLS = json.dumps([{"name": "name", "description": "bank"}, {"name": "url", "description": "site"}])
+    ENRICHED_COLS = json.dumps([{"name": "city", "description": "HQ city"}])
+
+    def _invoke_dry_run(self, runner, source_type: str, source_path, target_path, *, as_json: bool = False):
+        args = [
+            "enrich",
+            "run",
+            "--source-type",
+            source_type,
+            "--source",
+            str(source_path),
+            "--target",
+            str(target_path),
+            "--source-columns",
+            self.SOURCE_COLS,
+            "--enriched-columns",
+            self.ENRICHED_COLS,
+            "--dry-run",
+        ]
+        if as_json:
+            args.append("--json")
+        return runner.invoke(main, args)
+
+    def test_pretty_printed_json_counts_records(self, runner, tmp_path):
+        src = tmp_path / "two.json"
+        records = [
+            {"name": "PostFinance", "url": "postfinance.ch"},
+            {"name": "UBS", "url": "ubs.com"},
+        ]
+        src.write_text(json.dumps(records, indent=2) + "\n")
+
+        res_text = self._invoke_dry_run(runner, "json", src, tmp_path / "o.json")
+        assert res_text.exit_code == 0
+        assert "Rows:        2" in res_text.output
+
+        res_json = self._invoke_dry_run(runner, "json", src, tmp_path / "o.json", as_json=True)
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.output)["row_count"] == 2
+
+    def test_compact_single_line_json_counts_records(self, runner, tmp_path):
+        src = tmp_path / "two-compact.json"
+        records = [
+            {"name": "PostFinance", "url": "postfinance.ch"},
+            {"name": "UBS", "url": "ubs.com"},
+        ]
+        src.write_text(json.dumps(records, separators=(",", ":")))
+
+        res_json = self._invoke_dry_run(runner, "json", src, tmp_path / "o.json", as_json=True)
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.output)["row_count"] == 2
+
+    def test_empty_json_array_reports_zero_rows(self, runner, tmp_path):
+        src = tmp_path / "empty.json"
+        src.write_text("[]")
+
+        res_json = self._invoke_dry_run(runner, "json", src, tmp_path / "o.json", as_json=True)
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.output)["row_count"] == 0
+
+    def test_non_list_or_invalid_json_omits_row_count(self, runner, tmp_path):
+        obj_src = tmp_path / "obj.json"
+        obj_src.write_text('{"name": "UBS"}')
+        res_obj = self._invoke_dry_run(runner, "json", obj_src, tmp_path / "o.json", as_json=True)
+        assert res_obj.exit_code == 0
+        assert "row_count" not in json.loads(res_obj.output)
+
+        bad_src = tmp_path / "bad.json"
+        bad_src.write_text("{not valid json")
+        res_bad = self._invoke_dry_run(runner, "json", bad_src, tmp_path / "o.json", as_json=True)
+        assert res_bad.exit_code == 0
+        assert "row_count" not in json.loads(res_bad.output)
+
+    def test_csv_with_multiline_quoted_field_counts_records(self, runner, tmp_path):
+        src = tmp_path / "rows.csv"
+        src.write_text('name,url\n"Post\nFinance",postfinance.ch\nUBS,ubs.com\n')
+
+        res_json = self._invoke_dry_run(runner, "csv", src, tmp_path / "o.csv", as_json=True)
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.output)["row_count"] == 2
+
+    def test_empty_csv_reports_zero_rows(self, runner, tmp_path):
+        src = tmp_path / "empty.csv"
+        src.write_text("")
+
+        res_json = self._invoke_dry_run(runner, "csv", src, tmp_path / "o.csv", as_json=True)
+        assert res_json.exit_code == 0
+        assert json.loads(res_json.output)["row_count"] == 0

@@ -1885,6 +1885,33 @@ def enrich():
     pass
 
 
+def _count_source_rows(source_type: str, source: str) -> int | None:
+    """Count rows in a local source file for ``enrich run --dry-run``.
+
+    Returns ``None`` for non-file sources (e.g., duckdb/bigquery), missing
+    files, or unreadable/unexpectedly structured files.
+    """
+    if not source or not os.path.isfile(source):
+        return None
+
+    if source_type == "csv":
+        try:
+            with open(source, newline="") as f:
+                return sum(1 for _ in csv.DictReader(f))
+        except OSError:
+            return None
+
+    if source_type == "json":
+        try:
+            with open(source) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+        return len(data) if isinstance(data, list) else None
+
+    return None
+
+
 @enrich.command(name="run")
 @click.argument("config_file", required=False)
 @click.option("--source-type", type=click.Choice(AVAILABLE_SOURCE_TYPES), help="Data source type")
@@ -2020,13 +2047,10 @@ def enrich_run(
 
             if dry_run:
                 # Count rows in source file
-                row_count = None
                 source_display = source
                 if inline_data:
                     source_display = "<inline data>"
-                if source and os.path.exists(source):
-                    with open(source) as f:
-                        row_count = sum(1 for _ in f) - 1  # subtract header
+                row_count = _count_source_rows(source_type, source)
 
                 dry_run_data: dict[str, Any] = {
                     "dry_run": True,
