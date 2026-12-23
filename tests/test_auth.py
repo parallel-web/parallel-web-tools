@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from email.message import Message
-from typing import Any
 from unittest import mock
 
 import httpx
@@ -968,14 +967,15 @@ class TestOAuthParallelRequests:
 
     def test_sends_bearer_token_and_no_api_key(self, creds_file, sent):
         _save_oauth_org(access_token="pat_live", access_token_expires_at=4102444800)
-        OAuthParallel(base_url="https://api.parallel.ai").post("/v1beta/tasks/suggest", cast_to=dict[str, Any], body={})
+        data = OAuthParallel(base_url="https://api.parallel.ai").post("/v1beta/tasks/suggest", cast_to=object, body={})
+        assert data == {"ok": True}
         assert sent[0].headers["Authorization"] == "Bearer pat_live"
         assert "x-api-key" not in sent[0].headers
 
     def test_reauth_error_reaches_caller_unwrapped(self, creds_file, sent):
         client = OAuthParallel(base_url="https://api.parallel.ai")
         with pytest.raises(ReauthenticationRequired):
-            client.post("/v1beta/tasks/suggest", cast_to=dict[str, Any], body={})
+            client.post("/v1beta/tasks/suggest", cast_to=object, body={})
         assert sent == []
 
     def test_async_client_sends_bearer_token(self, creds_file, sent):
@@ -985,7 +985,8 @@ class TestOAuthParallelRequests:
 
         async def run():
             client = AsyncOAuthParallel(base_url="https://api.parallel.ai")
-            await client.post("/v1beta/tasks/suggest", cast_to=dict[str, Any], body={})
+            data = await client.post("/v1beta/tasks/suggest", cast_to=object, body={})
+            assert data == {"ok": True}
 
         asyncio.run(run())
         assert sent[0].headers["Authorization"] == "Bearer pat_async"
