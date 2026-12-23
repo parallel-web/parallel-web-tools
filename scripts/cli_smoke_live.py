@@ -8,7 +8,7 @@ from cli_smoke import command_paths, invoke_cli, json_result, live_research, liv
 from cli_smoke_cases import DECIDE_QUESTION, enrich_cases, findall_cases
 
 LIVE_CASES = {
-    "web": {"search", "extract", "fetch"},
+    "web": {"search", "extract", "fetch", "images search"},
     "decide": {"decide"},
     "research": {"research processors", "research run", "research status", "research poll"},
     "enrich": {"enrich suggest", "enrich plan", "enrich run", "enrich status", "enrich poll"},
