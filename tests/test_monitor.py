@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
-from parallel_web_tools.cli.commands import main
+from parallel_web_tools.cli.commands import EXIT_BAD_INPUT, main
 from parallel_web_tools.core.monitor import (
     MONITOR_EVENT_TYPES,
     MONITOR_FREQUENCY_PRESETS,
@@ -67,6 +67,7 @@ class TestConstants:
         assert "snapshot" in MONITOR_TYPES
         assert "lite" in MONITOR_PROCESSORS
         assert "base" in MONITOR_PROCESSORS
+        assert "core" in MONITOR_PROCESSORS
 
     def test_resolve_frequency_alias(self):
         assert resolve_frequency("daily") == "1d"
@@ -436,6 +437,47 @@ class TestMonitorUpdateCommand:
     def test_no_fields_fails(self, runner):
         result = runner.invoke(main, ["monitor", "update", "mon_abc"])
         assert result.exit_code != 0
+
+    def test_processor_only(self, runner, mock_client):
+        mock_client.monitor.update.return_value = _model(monitor_id="mon_abc", type="snapshot", processor="core")
+
+        result = runner.invoke(main, ["monitor", "update", "mon_abc", "--processor", "core", "--json"])
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["processor"] == "core"
+        mock_client.monitor.retrieve.assert_not_called()
+        mock_client.monitor.update.assert_called_once_with("mon_abc", processor="core")
+
+    def test_query_only(self, runner, mock_client):
+        mock_client.monitor.retrieve.return_value = _model(type="event_stream")
+        mock_client.monitor.update.return_value = _model(monitor_id="mon_abc")
+
+        result = runner.invoke(main, ["monitor", "update", "mon_abc", "--query", "Track AI news"])
+
+        assert result.exit_code == 0
+        mock_client.monitor.update.assert_called_once_with(
+            "mon_abc", type="event_stream", settings={"query": "Track AI news"}
+        )
+
+    def test_query_rejected_for_snapshot(self, runner, mock_client):
+        mock_client.monitor.retrieve.return_value = _model(type="snapshot")
+
+        result = runner.invoke(
+            main, ["monitor", "update", "mon_abc", "--query", "Track AI news", "--processor", "core", "--json"]
+        )
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "only supported for event_stream monitors" in json.loads(result.output)["error"]["message"]
+        mock_client.monitor.retrieve.assert_called_once_with("mon_abc")
+        mock_client.monitor.update.assert_not_called()
+
+    def test_blank_query_rejected_with_other_flags(self, runner, mock_client):
+        result = runner.invoke(main, ["monitor", "update", "mon_abc", "--query", "  ", "--frequency", "1h", "--json"])
+
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "Query must not be empty" in json.loads(result.output)["error"]["message"]
+        mock_client.monitor.retrieve.assert_not_called()
+        mock_client.monitor.update.assert_not_called()
 
     def test_frequency(self, runner):
         with mock.patch("parallel_web_tools.cli.commands.update_monitor") as patched:
