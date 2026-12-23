@@ -26,6 +26,7 @@ from parallel.types.decision_response import (
     DecisionResponse,
 )
 from parallel.types.decision_state_param import DecisionStateParam
+from parallel.types.fetch_policy_param import FetchPolicyParam
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -1269,6 +1270,9 @@ _DEPRECATED_SEARCH_MODE_ALIASES = {
     "one-shot": "basic",
     "agentic": "advanced",
 }
+_AS_OF_HELP = (
+    "Use archived page versions at or before this cutoff (ISO 8601 date or timestamp, requires Lookback access)"
+)
 
 
 def _emit_deprecation(message: str) -> None:
@@ -1285,7 +1289,7 @@ def build_search_v1_kwargs(
     source_policy: dict[str, Any] | None,
     excerpt_max_chars_per_result: int | None,
     excerpt_max_chars_total: int | None,
-    fetch_policy: dict[str, Any] | None,
+    fetch_policy: FetchPolicyParam | None,
     location: str | None = None,
     session_id: str | None = None,
     client_model: str | None = None,
@@ -1345,6 +1349,7 @@ def build_search_v1_kwargs(
 @click.option("--include-domains", multiple=True, help="Only search these domains (comma-separated or repeated)")
 @click.option("--exclude-domains", multiple=True, help="Exclude these domains (comma-separated or repeated)")
 @click.option("--after-date", help="Only results published on or after this date (YYYY-MM-DD)")
+@click.option("--as-of", help=_AS_OF_HELP)
 @click.option("--excerpt-max-chars-per-result", type=int, help="Max characters per result for excerpts")
 @click.option(
     "--excerpt-max-chars-total", type=int, default=60000, help="Max total characters for excerpts", show_default=True
@@ -1368,6 +1373,7 @@ def search(
     include_domains: tuple[str, ...],
     exclude_domains: tuple[str, ...],
     after_date: str | None,
+    as_of: str | None,
     excerpt_max_chars_per_result: int | None,
     excerpt_max_chars_total: int | None,
     max_age_seconds: int | None,
@@ -1412,7 +1418,9 @@ def search(
 
         client = get_client(source="cli")
 
-        fetch_policy: dict[str, Any] = {}
+        fetch_policy: FetchPolicyParam = {}
+        if as_of is not None:
+            fetch_policy["as_of"] = as_of
         if max_age_seconds is not None:
             fetch_policy["max_age_seconds"] = max_age_seconds
         if timeout_seconds is not None:
@@ -1689,7 +1697,7 @@ def build_extract_v1_kwargs(
     full_content_max_chars: int | None,
     excerpt_max_chars_per_result: int | None,
     excerpt_max_chars_total: int | None,
-    fetch_policy: dict[str, Any] | None,
+    fetch_policy: FetchPolicyParam | None,
     session_id: str | None = None,
     client_model: str | None = None,
 ) -> dict[str, Any]:
@@ -1735,6 +1743,7 @@ def build_extract_v1_kwargs(
 @click.option("--no-excerpts", is_flag=True, help="Strip excerpts from output (V1 always returns them server-side)")
 @click.option("--excerpt-max-chars-per-result", type=int, help="Max characters per result for excerpts")
 @click.option("--excerpt-max-chars-total", type=int, help="Max total characters for excerpts across all URLs")
+@click.option("--as-of", help=_AS_OF_HELP)
 @click.option("--max-age-seconds", type=int, help="Max age in seconds before fetching live content (min 600)")
 @click.option("--timeout-seconds", type=float, help="Timeout in seconds for fetching live content")
 @click.option("--disable-cache-fallback", is_flag=True, help="Return error instead of stale cached content")
@@ -1754,6 +1763,7 @@ def extract(
     no_excerpts: bool,
     excerpt_max_chars_per_result: int | None,
     excerpt_max_chars_total: int | None,
+    as_of: str | None,
     max_age_seconds: int | None,
     timeout_seconds: float | None,
     disable_cache_fallback: bool,
@@ -1779,7 +1789,9 @@ def extract(
 
         client = get_client(source="cli")
 
-        fetch_policy: dict[str, Any] = {}
+        fetch_policy: FetchPolicyParam = {}
+        if as_of is not None:
+            fetch_policy["as_of"] = as_of
         if max_age_seconds is not None:
             fetch_policy["max_age_seconds"] = max_age_seconds
         if timeout_seconds is not None:
