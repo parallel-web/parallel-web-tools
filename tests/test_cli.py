@@ -1,8 +1,10 @@
 """Tests for the CLI commands."""
 
+import importlib
 import json
 import os
 import re
+import sys
 from datetime import date, datetime, timezone
 from unittest import mock
 
@@ -793,6 +795,21 @@ class TestCLIExtrasAndStandaloneMode:
         result = runner.invoke(main, ["enrich", "--help"])
         assert result.exit_code == 0
         assert "plan" in result.output
+
+    def test_cli_extras_available_without_duckdb(self):
+        """The [cli] extra alone should enable the planner; DuckDB is a separate extra."""
+        import parallel_web_tools.cli as cli_pkg
+
+        # A None entry in sys.modules makes `import duckdb` raise ImportError.
+        with mock.patch.dict(sys.modules, {"duckdb": None}), mock.patch.dict(cli_pkg.__dict__):
+            sys.modules.pop("parallel_web_tools.cli.commands", None)
+            sys.modules.pop("parallel_web_tools.cli.planner", None)
+
+            commands = importlib.import_module("parallel_web_tools.cli.commands")
+
+            assert commands._CLI_EXTRAS_AVAILABLE is True
+            assert "plan" in commands.enrich.commands
+            assert sys.modules["parallel_web_tools.cli.planner"].get_duckdb_columns("data.db", "companies") == []
 
     def test_enrich_run_yaml_config_works_when_extras_available(self, runner, tmp_path):
         """YAML config should work when CLI extras are installed."""

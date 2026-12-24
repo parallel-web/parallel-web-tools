@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import questionary
 import yaml
 from questionary import Style
@@ -125,6 +124,14 @@ def get_csv_columns(file_path: str) -> list[str]:
 
 def get_duckdb_columns(db_path: str, table_name: str) -> list[str]:
     """Get column names from DuckDB table."""
+    try:
+        import duckdb
+    except ImportError:
+        console.print(
+            "[yellow]Warning: Reading DuckDB tables requires: pip install parallel-web-tools\\[duckdb][/yellow]"
+        )
+        return []
+
     try:
         with duckdb.connect(db_path) as con:
             result = con.execute(
