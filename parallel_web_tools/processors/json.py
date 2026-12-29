@@ -6,6 +6,7 @@ from typing import Any
 
 from parallel_web_tools.core import InputSchema, parse_input_and_output_models, run_tasks
 from parallel_web_tools.core.batch import create_task_group
+from parallel_web_tools.processors._output import output_file
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ def process_json(
     )
 
     # Write results to target JSON
-    with open(schema.target, "w") as f:
+    with output_file(schema.target) as f:
         json.dump(output_rows, f, indent=2)
 
     return None

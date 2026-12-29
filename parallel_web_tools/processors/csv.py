@@ -6,6 +6,7 @@ from typing import Any
 
 from parallel_web_tools.core import InputSchema, parse_input_and_output_models, run_tasks
 from parallel_web_tools.core.batch import create_task_group
+from parallel_web_tools.processors._output import output_file
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ def process_csv(
     )
 
     # Write results to target CSV
-    with open(schema.target, "w", newline="") as f:
+    with output_file(schema.target, newline="") as f:
         fieldnames = output_rows[0].keys()
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
