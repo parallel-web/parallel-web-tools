@@ -3425,3 +3425,45 @@ class TestBalanceAddCommand:
 
         assert result.exit_code == EXIT_API_ERROR
         assert "Balance API error" in result.output
+
+
+@pytest.mark.parametrize(
+    ("kind", "contents", "expected"),
+    [
+        ("json", '[{"name":"A"},{"name":"B"}]', 2),
+        ("json", json.dumps([{"name": "A"}, {"name": "B"}], indent=2), 2),
+        ("json", "[]", 0),
+        ("json", "{}", None),
+        ("json", "[", None),
+        ("csv", 'name\n"two\nlines"\nB\n', 2),
+        ("csv", "name\n", 0),
+    ],
+)
+def test_enrich_dry_run_counts_records(runner, tmp_path, kind, contents, expected):
+    source = tmp_path / f"input.{kind}"
+    source.write_text(contents)
+    result = runner.invoke(
+        main,
+        [
+            "enrich",
+            "run",
+            "--source-type",
+            kind,
+            "--source",
+            str(source),
+            "--target",
+            str(tmp_path / f"output.{kind}"),
+            "--source-columns",
+            '[{"name":"name","description":"bank"}]',
+            "--enriched-columns",
+            '[{"name":"city","description":"HQ city"}]',
+            "--dry-run",
+            "--json",
+        ],
+    )
+    if expected is None:
+        assert result.exit_code == EXIT_BAD_INPUT
+        assert "row_count" not in json.loads(result.output)
+    else:
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["row_count"] == expected

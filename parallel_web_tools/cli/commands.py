@@ -2077,9 +2077,18 @@ def enrich_run(
                 source_display = source
                 if inline_data:
                     source_display = "<inline data>"
-                if source and os.path.exists(source):
+                if source_type in ("csv", "json") and os.path.exists(source):
                     with open(source) as f:
-                        row_count = sum(1 for _ in f) - 1  # subtract header
+                        if source_type == "json":
+                            try:
+                                records = json.load(f)
+                            except json.JSONDecodeError as exc:
+                                raise click.UsageError(f"Invalid JSON source: {exc}") from exc
+                            if not isinstance(records, list):
+                                raise click.UsageError("Expected a JSON array of records.")
+                            row_count = len(records)
+                        else:
+                            row_count = sum(1 for _ in csv.DictReader(f))
 
                 dry_run_data: dict[str, Any] = {
                     "dry_run": True,
