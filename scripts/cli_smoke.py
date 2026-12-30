@@ -154,6 +154,11 @@ def json_result(stdout: str, args: tuple[str, ...], *, lines: bool = False) -> A
 
 
 def run_case(cli: Path, case: Case, env: dict[str, str], server: LocalApi, cwd: Path) -> None:
+    # These overrides take precedence over the temporary HOME set by invoke_cli.
+    # Keep configure-mcp and skills installs inside the case directory.
+    env = env.copy()
+    for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "PARALLEL_SKILLS_GLOBAL_DIR"):
+        env.pop(key, None)
     server.exchanges.extend(case.exchanges)
     try:
         stdout = invoke_cli(cli, case.args, env, cwd)

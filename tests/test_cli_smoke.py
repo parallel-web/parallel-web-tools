@@ -1,9 +1,10 @@
-"""Safety and cost gating for the manual live smoke runner (no network calls)."""
+"""Isolation and cost gating for the CLI smoke runners (no network calls)."""
 
 import importlib
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,25 @@ import pytest
 def live(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     return importlib.import_module("cli_smoke_live")
+
+
+def test_offline_case_ignores_external_install_paths(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    smoke = importlib.import_module("cli_smoke")
+    overrides = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PARALLEL_SKILLS_GLOBAL_DIR"}
+    inherited = dict.fromkeys(overrides, str(tmp_path / "outside"))
+    case_dir = tmp_path / "case"
+
+    def run(args, *, env, **kwargs):
+        assert env["HOME"] == env["USERPROFILE"] == str(case_dir)
+        assert overrides.isdisjoint(env)
+        return subprocess.CompletedProcess(args, 0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    case = smoke.Case("configure-mcp", ("configure-mcp", "claude", "codex"), (), "ok")
+    server = SimpleNamespace(exchanges=[], errors=[])
+    smoke.run_case(Path("parallel-cli"), case, inherited, server, case_dir)
+    assert inherited.keys() == overrides
 
 
 def test_cost_gate(live):
