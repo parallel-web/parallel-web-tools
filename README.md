@@ -75,6 +75,8 @@ parallel-cli
 ├── logout                  # Remove stored credentials
 ├── usage get               # Show billed organization usage and costs
 ├── search                  # Web search
+├── images                  # Image search commands
+│   └── search              # Find images and their source pages
 ├── decide                  # Answer yes/no, choice, and score questions using web evidence
 ├── extract / fetch         # Extract content from URLs
 ├── research                # Deep research commands
@@ -257,6 +259,16 @@ parallel-cli memory clear --scope-key workspace_acme --confirm-clear --json
 Omit `--scope-key` / `--memory-scope-key` to use personal Memory when the
 credential and account are eligible. Application credentials require a stable
 scope key containing only letters, digits, underscores, or hyphens.
+
+### 7. Search Images
+
+```bash
+parallel-cli images search --query "Golden Gate Bridge sunset" --query "Golden Gate Bridge panorama" --json
+```
+
+Image search requires at least one `--query`. Add `--objective` to refine the
+results or `--mode fast` for lower latency. The default mode is `advanced`.
+See the [Images API quickstart](https://docs.parallel.ai/image-search/image-search-quickstart).
 
 ## Non-Interactive Mode (for AI Agents & Scripts)
 
