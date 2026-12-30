@@ -26,6 +26,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import duckdb
 
@@ -53,6 +54,7 @@ def enrich_table(
 
     This function reads data from a source table, enriches it using the
     Parallel API, and returns a DuckDB relation with the results.
+    Source columns retain their DuckDB types. Generated columns are VARCHAR.
 
     Args:
         conn: DuckDB connection.
@@ -98,127 +100,86 @@ def enrich_table(
     """
     start_time = time.time()
 
-    # Read source data
-    source_cols = list(input_columns.values())
-    select_cols = ", ".join(f'"{col}"' for col in source_cols)
-
-    # Handle both table names and queries
     if source_table.strip().upper().startswith("SELECT"):
-        query = source_table
+        query = source_table.rstrip().removesuffix(";")
     else:
+        select_cols = ", ".join(_column(col) for col in input_columns.values())
         query = f"SELECT {select_cols} FROM {quote_identifier(source_table)}"
 
-    rows = conn.execute(query).fetchall()
-    col_names = [desc[0] for desc in conn.description]
-
-    if not rows:
-        # Return empty result
-        schema = build_output_schema(output_columns)
-        prop_names = list(schema["properties"].keys())
-        empty_cols = ", ".join(f"NULL::VARCHAR AS {name}" for name in prop_names)
-        if include_basis:
-            empty_cols += ", NULL::VARCHAR AS _basis"
-        empty_query = f"SELECT {select_cols}, {empty_cols} FROM {quote_identifier(source_table)} WHERE 1=0"
-        rel = conn.sql(empty_query)
-
-        return EnrichmentResult(
-            result=rel,
-            success_count=0,
-            error_count=0,
-            errors=[],
-            elapsed_time=time.time() - start_time,
+    # Evaluate volatile queries only once. Store an explicit position so results
+    # stay aligned even when inputs repeat or the source changes during the call.
+    token = uuid4().hex
+    snapshot = f"_parallel_source_{token}"
+    position = f"_parallel_position_{token}"
+    conn.execute(f"CREATE TEMP TABLE {snapshot} AS SELECT row_number() OVER () AS {position}, * FROM (\n{query}\n)")
+    try:
+        # Fetch only task inputs, even when a SELECT includes extra columns.
+        projection = ", ".join(_column(col) for col in input_columns.values()) or position
+        rows = conn.execute(f"SELECT {projection} FROM {snapshot} ORDER BY {position}").fetchall()
+        inputs = [
+            {key: str(value) for key, value in zip(input_columns, row, strict=False) if value is not None}
+            for row in rows
+        ]
+        del rows
+        results = (
+            enrich_batch(
+                inputs=inputs,
+                output_columns=output_columns,
+                api_key=api_key,
+                processor=processor,
+                timeout=timeout,
+                include_basis=include_basis,
+                source="duckdb",
+            )
+            if inputs
+            else []
         )
 
-    # Convert rows to input dicts
-    inputs = []
-    col_index_map = {name: i for i, name in enumerate(col_names)}
+        names = list(build_output_schema(output_columns)["properties"])
+        if include_basis:
+            names.append("_basis")
+        values: list[list[object]] = [[] for _ in names]
+        errors = []
+        for i, (_, result) in enumerate(zip(inputs, results, strict=True)):
+            if "error" in result:
+                errors.append({"row": i, "error": result["error"]})
+                result = {}
+            for name, column in zip(names, values, strict=True):
+                column.append(result.get("basis" if include_basis and name == "_basis" else name))
+            if progress_callback:
+                progress_callback(i + 1, len(inputs))
 
-    for row in rows:
-        input_data = {}
-        for desc, col_name in input_columns.items():
-            idx = col_index_map.get(col_name)
-            if idx is not None:
-                value = row[idx]
-                if value is not None:
-                    input_data[desc] = str(value)
-        inputs.append(input_data)
+        if include_basis:
+            # A single list of differently shaped citation structs would cause
+            # DuckDB to union their fields. Cast each row before combining them.
+            basis = values[-1]
+            for start in range(0, len(basis), 512):
+                chunk = basis[start : start + 512]
+                casts = ", ".join(["?::VARCHAR"] * len(chunk))
+                basis[start : start + len(chunk)] = conn.execute(f"SELECT {casts}", chunk).fetchall()[0]
 
-    # Call the shared enrichment function
-    results = enrich_batch(
-        inputs=inputs,
-        output_columns=output_columns,
-        api_key=api_key,
-        processor=processor,
-        timeout=timeout,
-        include_basis=include_basis,
-        source="duckdb",
-    )
-
-    # Build output schema to get property names
-    schema = build_output_schema(output_columns)
-    prop_names = list(schema["properties"].keys())
-
-    # Process results
-    errors = []
-    success_count = 0
-    error_count = 0
-
-    enriched_rows = []
-    for i, (original_row, result) in enumerate(zip(rows, results, strict=True)):
-        row_data = list(original_row)
-
-        if "error" in result:
-            error_count += 1
-            errors.append({"row": i, "error": result["error"]})
-            for _ in prop_names:
-                row_data.append(None)
-            if include_basis:
-                row_data.append(None)
-        else:
-            success_count += 1
-            for name in prop_names:
-                row_data.append(result.get(name))
-            if include_basis:
-                row_data.append(result.get("basis"))
-
-        enriched_rows.append(tuple(row_data))
-
-        if progress_callback:
-            progress_callback(i + 1, len(rows))
-
-    # Create result relation
-    all_col_names = list(col_names) + prop_names
-    if include_basis:
-        all_col_names.append("_basis")
-
-    # Create a temporary table with results
-    temp_table = f"_parallel_enriched_{int(time.time() * 1000)}"
-
-    # Build column definitions
-    col_defs = ", ".join(f'"{name}" VARCHAR' for name in all_col_names)
-    temp_quoted = quote_identifier(temp_table)
-    conn.execute(f"CREATE TEMP TABLE {temp_quoted} ({col_defs})")
-
-    # Insert data
-    if enriched_rows:
-        placeholders = ", ".join(["?"] * len(all_col_names))
-        insert_sql = f"INSERT INTO {temp_quoted} VALUES ({placeholders})"
-        conn.executemany(insert_sql, enriched_rows)
-
-    # Create result relation or table
-    if result_table:
-        result_quoted = quote_identifier(result_table)
-        conn.execute(f"CREATE TABLE {result_quoted} AS SELECT * FROM {temp_quoted}")
-        rel = conn.sql(f"SELECT * FROM {result_quoted}")
-    else:
-        rel = conn.sql(f"SELECT * FROM {temp_quoted}")
-
-    elapsed = time.time() - start_time
+        # Bind one vector per generated column. Source values never round-trip
+        # through Python (which truncates sub-microsecond timestamps).
+        projections = [f"* EXCLUDE ({position})"]
+        projections.extend(f"(?::VARCHAR[])[{position}] AS {_column(name)}" for name in names)
+        target = quote_identifier(result_table) if result_table else f"_parallel_enriched_{token}"
+        kind = "TABLE" if result_table else "TEMP TABLE"
+        conn.execute(
+            f"CREATE {kind} {target} AS SELECT {', '.join(projections)} FROM {snapshot} ORDER BY {position}",
+            values,
+        )
+    finally:
+        conn.execute(f"DROP TABLE {snapshot}")
 
     return EnrichmentResult(
-        result=rel,
-        success_count=success_count,
-        error_count=error_count,
+        result=conn.sql(f"SELECT * FROM {target}"),
+        success_count=len(inputs) - len(errors),
+        error_count=len(errors),
         errors=errors,
-        elapsed_time=elapsed,
+        elapsed_time=time.time() - start_time,
     )
+
+
+def _column(name: str) -> str:
+    """Quote a single column name, including literal dots."""
+    return '"' + name.replace('"', '""') + '"'

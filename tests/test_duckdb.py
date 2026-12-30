@@ -60,6 +60,92 @@ class TestEnrichmentResult:
 class TestEnrichTable:
     """Tests for enrich_table function."""
 
+    @pytest.mark.parametrize("named", [False, True])
+    def test_native_values_survive_enrichment(self, conn, named):
+        conn.execute("""
+            CREATE TABLE ledger AS
+            SELECT n::DECIMAL(12,2) amount, true AS active,
+                   TIMESTAMP_NS '2025-01-01 00:00:00.000000123' AS ts,
+                   [n, NULL] AS items, {'value': n} AS details
+            FROM (VALUES (2), (10)) t(n)
+        """)
+        with mock.patch("parallel_web_tools.integrations.duckdb.batch.enrich_batch") as batch:
+            batch.return_value = [{"label": "a"}, {"label": "b"}]
+            out = enrich_table(
+                conn,
+                "SELECT * FROM ledger ORDER BY amount;",
+                {"price": "amount"},
+                ["Label"],
+                result_table="saved" if named else None,
+            )
+        assert batch.call_args.kwargs["inputs"] == [{"price": "2.00"}, {"price": "10.00"}]
+        assert out.result.types[:-1] == conn.table("ledger").types
+        assert str(out.result.types[-1]) == "VARCHAR"
+        assert out.result.aggregate("max(amount), sum(amount), min(epoch_ns(ts))").fetchone() == (
+            10,
+            12,
+            conn.sql("SELECT min(epoch_ns(ts)) FROM ledger").fetchone()[0],
+        )
+        assert out.result.project("items, details, label").fetchall() == [
+            ([2, None], {"value": 2}, "a"),
+            ([10, None], {"value": 10}, "b"),
+        ]
+        if named:
+            assert conn.table("saved").fetchall() == out.result.fetchall()
+            assert conn.sql("SELECT count(*) FROM duckdb_tables() WHERE temporary").fetchone() == (0,)
+
+    def test_basis_shapes_are_independent(self, conn):
+        bases = [[{"field": "a", "url": "x"}], [{"field": "b", "title": "y"}]]
+        expected = [conn.execute("SELECT ?::VARCHAR", [basis]).fetchone()[0] for basis in bases]
+        with mock.patch("parallel_web_tools.integrations.duckdb.batch.enrich_batch") as batch:
+            batch.return_value = [{"basis": basis} for basis in bases]
+            out = enrich_table(conn, "SELECT i FROM range(2) t(i)", {"i": "i"}, ["Label"], include_basis=True)
+        assert out.result.project("_basis").fetchall() == [(value,) for value in expected]
+
+    def test_snapshot_alignment(self, conn):
+        conn.execute("CREATE SEQUENCE calls")
+        conn.execute("CREATE TABLE src AS SELECT i AS id, i%2 AS bucket FROM range(5000) t(i)")
+
+        def respond(inputs, **kwargs):
+            conn.execute("DELETE FROM src")
+            assert len(inputs) == 5000
+            return [{"error": "missing"} if i == 2048 else {"label": str(i)} for i in range(len(inputs))]
+
+        with mock.patch("parallel_web_tools.integrations.duckdb.batch.enrich_batch", side_effect=respond):
+            out = enrich_table(
+                conn,
+                "SELECT id, bucket, nextval('calls') AS tick FROM src ORDER BY id DESC",
+                {"key": "bucket"},
+                ["Label"],
+            )
+        assert out.errors == [{"row": 2048, "error": "missing"}]
+        assert conn.sql("SELECT currval('calls')").fetchone() == (5000,)
+        assert out.result.project("id, label").fetchall() == [
+            (4999 - i, None if i == 2048 else str(i)) for i in range(5000)
+        ]
+
+    @pytest.mark.parametrize("failure", ["api", "callback", "count", "target"])
+    def test_cleanup_on_failure(self, conn, failure):
+        conn.execute("CREATE TABLE src AS SELECT 1 AS id")
+        with mock.patch("parallel_web_tools.integrations.duckdb.batch.enrich_batch") as batch:
+            if failure == "api":
+                batch.side_effect = RuntimeError("api")
+            batch.return_value = [] if failure == "count" else [{"label": "ok"}]
+            callback = mock.Mock(side_effect=RuntimeError("callback")) if failure == "callback" else None
+            expected = {"count": ValueError, "target": duckdb.CatalogException}.get(failure, RuntimeError)
+            with pytest.raises(expected):
+                enrich_table(conn, "src", {"id": "id"}, ["Label"], result_table="src", progress_callback=callback)
+        assert conn.sql("SELECT count(*) FROM duckdb_tables() WHERE temporary").fetchone() == (0,)
+        assert conn.table("src").fetchall() == [(1,)]
+
+    def test_empty_named_result_preserves_schema(self, conn):
+        conn.execute('CREATE TABLE src ("price.usd" DECIMAL(18,4))')
+        with mock.patch("parallel_web_tools.integrations.duckdb.batch.enrich_batch") as batch:
+            out = enrich_table(conn, "src", {"price": "price.usd"}, ["Label"], result_table="saved", include_basis=True)
+        batch.assert_not_called()
+        assert out.result.fetchall() == []
+        assert [str(t) for t in conn.table("saved").types] == ["DECIMAL(18,4)", "VARCHAR", "VARCHAR"]
+
     def test_empty_table(self, conn):
         """Should handle empty table."""
         conn.execute("CREATE TABLE empty_companies (name VARCHAR)")
