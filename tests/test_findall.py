@@ -422,6 +422,93 @@ class TestGetFindallResult:
         assert result["candidates"] == []
 
 
+@pytest.fixture
+def enriched_run(mock_parallel_client):
+    api = mock_parallel_client.beta.findall
+    api.ingest.return_value.enrichments = [
+        {"output_schema": {"json_schema": {"properties": {field: {"type": "string"}}}}} for field in ("city", "country")
+    ]
+    api.create.return_value = _make_run()
+    api.retrieve.return_value = _make_run(status="completed", is_active=False, matched=1)
+    api.result.return_value = _make_result(
+        matched=1, candidates=[{"match_status": "matched", "output": {"city": "Oslo"}}]
+    )
+    return api
+
+
+@pytest.mark.parametrize("failure", ["submission", "failed", "cancelled", "timeout"])
+def test_incomplete_enrichment_preserves_cli_output(enriched_run, runner, tmp_path, failure):
+    target = tmp_path / "companies.json"
+    target.write_text("previous export")
+    if failure == "submission":
+        enriched_run.enrich.side_effect = [None, RuntimeError("rejected")]
+    elif failure in ("failed", "cancelled"):
+        enriched_run.result.return_value.run.status.status = failure
+
+    with (
+        mock.patch("parallel_web_tools.core.findall.sleep"),
+        mock.patch("parallel_web_tools.core.findall.monotonic", side_effect=[0, 0, 1]),
+    ):
+        result = runner.invoke(main, ["findall", "run", "companies", "--timeout", "1", "--json", "-o", str(target)])
+
+    assert target.read_text() == "previous export"
+    assert result.exit_code == (5 if failure == "timeout" else 4)
+    error = json.loads(result.output)["error"]
+    assert "findall_abc123" in error["message"]
+    assert error["type"] == ("TimeoutError" if failure == "timeout" else "RuntimeError")
+    enriched_run.create.assert_called_once()
+
+
+def test_enrichment_waits_for_all_fields_on_all_matches(enriched_run):
+    ready = {"match_status": "matched", "output": {"city": "Oslo", "country": None}}
+    other = {"match_status": "unmatched"}
+    enriched_run.result.side_effect = [
+        _make_result(matched=2, candidates=[ready, {"match_status": "matched"}, other]),
+        _make_result(matched=2, candidates=[ready, ready, other]),
+    ]
+    with mock.patch("parallel_web_tools.core.findall.sleep") as sleep:
+        result = run_findall("companies", poll_interval=1)
+    sleep.assert_called_once_with(1)
+    assert result["candidates"] == [ready, ready, other]
+    assert enriched_run.enrich.call_count == 2
+
+
+def test_enrichment_zero_matches_needs_no_second_fetch(enriched_run):
+    enriched_run.result.return_value = _make_result(matched=0, candidates=[])
+    assert run_findall("companies")["candidates"] == []
+    enriched_run.result.assert_called_once()
+
+
+def test_failed_enrichment_preserves_duckdb_table(enriched_run):
+    duckdb = pytest.importorskip("duckdb")
+    from parallel_web_tools.integrations.duckdb import findall_table
+
+    enriched_run.result.return_value.run.status.status = "failed"
+    with duckdb.connect() as conn:
+        conn.execute("CREATE TABLE companies AS SELECT 42 AS id")
+        with pytest.raises(RuntimeError, match="findall_abc123"):
+            findall_table(conn, "companies", result_table="companies")
+        assert conn.sql("FROM companies").fetchall() == [(42,)]
+
+
+def test_enrichment_does_not_lose_matches_between_snapshots(enriched_run):
+    enriched_run.result.side_effect = [enriched_run.result.return_value, _make_result(matched=0, candidates=[])]
+    with (
+        mock.patch("parallel_web_tools.core.findall.monotonic", side_effect=[0, 8, 8, 10]),
+        mock.patch("parallel_web_tools.core.findall.sleep") as sleep,
+        pytest.raises(TimeoutError, match="0/1"),
+    ):
+        run_findall("companies", timeout=10, poll_interval=30)
+    sleep.assert_called_once_with(2)
+
+
+def test_enrichment_opt_out_keeps_raw_results(enriched_run):
+    result = run_findall("companies", enrich=False)
+    assert result["candidates"] == enriched_run.result.return_value.candidates
+    enriched_run.enrich.assert_not_called()
+    enriched_run.result.assert_called_once()
+
+
 class TestRunFindall:
     """Tests for run_findall function (full ingest + create + poll flow)."""
 
