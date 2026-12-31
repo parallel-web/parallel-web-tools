@@ -199,7 +199,7 @@ class TestRunResearch:
         mock_parallel_client.task_run.retrieve.return_value = mock_status
 
         with mock.patch("parallel_web_tools.core.polling.time.sleep"):
-            with mock.patch("parallel_web_tools.core.polling.time.time") as mock_time:
+            with mock.patch("parallel_web_tools.core.polling.monotonic") as mock_time:
                 # Simulate timeout by returning increasing time values
                 mock_time.side_effect = [0, 0, 5, 10, 15]
 

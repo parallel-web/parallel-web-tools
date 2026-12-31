@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
@@ -44,9 +45,9 @@ def poll_until(
         TimeoutError: If the task doesn't complete within timeout.
         RuntimeError: If the task fails or is cancelled.
     """
-    deadline = time.time() + timeout
+    deadline = monotonic() + timeout
 
-    while time.time() < deadline:
+    while monotonic() < deadline:
         response = retrieve()
         status = extract_status(response)
 
@@ -59,6 +60,9 @@ def poll_until(
 
             raise RuntimeError(format_error(response, status))
 
-        time.sleep(poll_interval)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
 
     raise TimeoutError(timeout_message)
