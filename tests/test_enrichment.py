@@ -295,6 +295,92 @@ class TestEnrichBatch:
 
         assert result == []
 
+    @pytest.mark.parametrize("sizes", [[999], [1000], [1000, 1], [1000, 1000], [1000, 1000, 1]])
+    def test_large_batch_uses_one_group_and_preserves_order(self, sizes):
+        inputs = [{"row": i} for i in range(sum(sizes))]
+        ids = [f"run_{i}" for i in range(len(inputs))]
+        group = mock.Mock()
+        group.create.return_value.task_group_id = "tg"
+        group.add_runs.side_effect = [SimpleNamespace(run_ids=ids[i : i + 1000]) for i in range(0, len(ids), 1000)]
+        # An inactive snapshot can still describe just the first request.
+        group.retrieve.side_effect = [
+            SimpleNamespace(
+                status=SimpleNamespace(is_active=False, task_run_status_counts={"completed": n}, num_task_runs=n)
+            )
+            for n in (sizes[0], len(ids))
+        ]
+        group.get_runs.return_value = (
+            SimpleNamespace(
+                type="task_run.state",
+                run=SimpleNamespace(run_id=run_id),
+                output=SimpleNamespace(content={"name": run_id}),
+            )
+            for run_id in reversed(ids)
+        )
+
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_client", return_value=SimpleNamespace(task_group=group)),
+            mock.patch("parallel_web_tools.core.batch.time.sleep"),
+        ):
+            results = enrich_batch(
+                inputs, ["Name"], processor="pro-fast", previous_interaction_id="ctx", include_basis=False
+            )
+
+        calls = group.add_runs.call_args_list
+        assert [len(call.kwargs["inputs"]) for call in calls] == sizes
+        assert all(
+            call.args == ("tg",) and call.kwargs["default_task_spec"] == calls[0].kwargs["default_task_spec"]
+            for call in calls
+        )
+        assert [item for call in calls for item in call.kwargs["inputs"]] == [
+            {"input": row, "processor": "pro-fast", "previous_interaction_id": "ctx"} for row in inputs
+        ]
+        group.create.assert_called_once()
+        assert group.retrieve.call_args_list == [mock.call("tg")] * min(2, len(sizes))
+        group.get_runs.assert_called_once()
+        assert results == [{"name": run_id} for run_id in ids]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [TimeoutError("connection lost"), ["short"], ["duplicate"] * 2, ["run_0", "new"]],
+        ids=["timeout", "short", "duplicate", "reused"],
+    )
+    def test_partial_submission_preserves_confirmed_rows(self, failure, monkeypatch):
+        monkeypatch.setattr("parallel_web_tools.core.batch._MAX_RUNS_PER_REQUEST", 2)
+        group = mock.Mock()
+        group.create.return_value.task_group_id = "tg_partial"
+        group.add_runs.side_effect = [
+            SimpleNamespace(run_ids=["run_0", "run_1"]),
+            failure if isinstance(failure, Exception) else SimpleNamespace(run_ids=failure),
+        ]
+        group.retrieve.return_value.status.is_active = False
+        group.retrieve.return_value.status.task_run_status_counts = {"completed": 2}
+        group.retrieve.return_value.status.num_task_runs = 2
+        group.get_runs.return_value = [
+            SimpleNamespace(
+                type="task_run.state",
+                run=SimpleNamespace(run_id="run_1"),
+                output=SimpleNamespace(content={"name": "confirmed"}),
+            ),
+            SimpleNamespace(
+                type="task_run.state",
+                run=SimpleNamespace(run_id="new"),
+                output=SimpleNamespace(content={"name": "unknown"}),
+            ),
+        ]
+        with (
+            mock.patch("parallel_web_tools.core.batch.create_client", return_value=SimpleNamespace(task_group=group)),
+            mock.patch("parallel_web_tools.core.batch.time.sleep"),
+        ):
+            results = enrich_batch([{"row": i} for i in range(5)], ["Name"], include_basis=False)
+
+        assert group.add_runs.call_count == 2
+        assert len(results) == 5
+        assert results[0] == {"error": "No result"}
+        assert results[1] == {"name": "confirmed"}
+        assert all("tg_partial" in row["error"] for row in results[2:4])
+        assert "not submitted" in results[-1]["error"]
+
     def test_successful_enrichment(self):
         """Should return enriched results for valid inputs."""
         # Create mock objects
