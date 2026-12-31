@@ -14,6 +14,7 @@ The typical workflow is:
 from __future__ import annotations
 
 from collections.abc import Callable
+from time import monotonic, sleep
 from typing import Any, Literal, cast
 
 from parallel_web_tools.core.auth import create_client
@@ -227,6 +228,10 @@ def get_findall_result(
         Dict with findall_id, status, metrics, and candidates list.
     """
     client = create_client(api_key, source)
+    return _fetch_result(client, findall_id)
+
+
+def _fetch_result(client: Any, findall_id: str) -> dict[str, Any]:
     result = client.beta.findall.result(findall_id=findall_id)
     status_info = _extract_status_from_result(result)
     candidates = _serialize(getattr(result, "candidates", []))
@@ -273,14 +278,7 @@ def _poll_findall_until_complete(
         return _extract_status_info(response)["status"]
 
     def fetch_result():
-        result = client.beta.findall.result(findall_id=findall_id)
-        candidates = _serialize(getattr(result, "candidates", []))
-        result_status = _extract_status_from_result(result)
-        return {
-            "findall_id": findall_id,
-            **result_status,
-            "candidates": candidates or [],
-        }
+        return _fetch_result(client, findall_id)
 
     def format_error(response, status):
         termination = getattr(getattr(response, "status", None), "termination_reason", None)
@@ -308,63 +306,35 @@ def _poll_enrichments_until_complete(
     client: Any,
     findall_id: str,
     enrichment_schemas: list[dict[str, Any]],
-    timeout: int,
+    result: dict[str, Any],
+    deadline: float,
     poll_interval: int,
     on_status: FindAllStatusCallback | None,
 ) -> dict[str, Any]:
-    """Poll until enrichment data appears on all matched candidates.
+    """Wait for all matched rows before letting callers persist the snapshot."""
+    expected_fields = {field for schema in enrichment_schemas for field in schema.get("properties", {})}
+    # Keep the five-minute enrichment cap within the original polling budget.
+    deadline = min(deadline, monotonic() + 300)
+    recovery = f"Inspect the existing run with 'parallel-cli findall result {findall_id}'."
+    total = 0
+    while True:
+        status = result["status"]
+        if status in ("failed", "cancelled"):
+            raise RuntimeError(f"FindAll enrichment {status}. {recovery}")
 
-    After calling findall.enrich(), the enrichment values are populated
-    asynchronously. This polls the result endpoint until all matched
-    candidates have the enrichment fields populated in their output.
-    """
-    import time
-
-    # Collect expected enrichment field names from schemas
-    expected_fields: set[str] = set()
-    for schema in enrichment_schemas:
-        expected_fields.update(schema.get("properties", {}).keys())
-
-    if not expected_fields:
-        # Nothing to wait for
-        result = client.beta.findall.result(findall_id=findall_id)
-        candidates = _serialize(getattr(result, "candidates", []))
-        result_status = _extract_status_from_result(result)
-        return {"findall_id": findall_id, **result_status, "candidates": candidates or []}
-
-    # Use a shorter timeout for enrichment polling (5 min default, capped at main timeout)
-    enrich_timeout = min(300, timeout)
-    start = time.time()
-    while time.time() - start < enrich_timeout:
-        result = client.beta.findall.result(findall_id=findall_id)
-        candidates = _serialize(getattr(result, "candidates", []))
-        result_status = _extract_status_from_result(result)
-
-        # Bail if the run failed (enrichment can cause run to error)
-        if result_status.get("status") == "failed":
-            return {"findall_id": findall_id, **result_status, "candidates": candidates or []}
-
-        matched = [c for c in candidates if c.get("match_status") == "matched"]
-        if not matched:
-            return {"findall_id": findall_id, **result_status, "candidates": candidates or []}
-
-        # Check if all matched candidates have enrichment fields in output
-        all_enriched = all(expected_fields.issubset((c.get("output") or {}).keys()) for c in matched)
-
+        matched = [c for c in result["candidates"] if c.get("match_status") == "matched"]
+        total = max(total, len(matched), result["metrics"].get("matched_candidates_count") or 0)
+        enriched = sum(expected_fields.issubset(c.get("output") or {}) for c in matched)
         if on_status:
-            enriched_count = sum(1 for c in matched if expected_fields.issubset((c.get("output") or {}).keys()))
-            on_status("enriching", findall_id, {"enriched": enriched_count, "total": len(matched)})
+            on_status("enriching", findall_id, {"enriched": enriched, "total": total})
+        if status == "completed" and enriched == total:
+            return result
 
-        if all_enriched:
-            return {"findall_id": findall_id, **result_status, "candidates": candidates or []}
-
-        time.sleep(poll_interval)
-
-    # Timeout — return what we have
-    result = client.beta.findall.result(findall_id=findall_id)
-    candidates = _serialize(getattr(result, "candidates", []))
-    result_status = _extract_status_from_result(result)
-    return {"findall_id": findall_id, **result_status, "candidates": candidates or []}
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"FindAll enrichment timed out ({enriched}/{total} matches ready). {recovery}")
+        sleep(min(poll_interval, remaining))
+        result = _fetch_result(client, findall_id)
 
 
 def _add_enrichments(
@@ -442,8 +412,8 @@ def run_findall(
         Dict with findall_id, status, metrics, and candidates.
 
     Raises:
-        TimeoutError: If the run doesn't complete within timeout.
-        RuntimeError: If the run fails or is cancelled.
+        TimeoutError: If the run or its enrichments do not complete in time.
+        RuntimeError: If enrichment submission fails or the run fails or is cancelled.
     """
     client = create_client(api_key, source)
 
@@ -485,10 +455,14 @@ def run_findall(
     if enrich and enrichments:
         try:
             _add_enrichments(client, findall_id, enrichments)
-        except Exception:
-            enrichments = []
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not submit all FindAll enrichments. The run already exists. "
+                f"Check it with 'parallel-cli findall status {findall_id}' before retrying."
+            ) from exc
 
     # Step 4: Poll until the run completes (enrichments run in parallel)
+    deadline = monotonic() + timeout
     result = _poll_findall_until_complete(client, findall_id, timeout, poll_interval, on_status)
 
     # Step 5: Wait for enrichment data to appear on candidates
@@ -496,7 +470,7 @@ def run_findall(
         enrichment_schemas = _collect_enrichment_schemas(enrichments)
         if enrichment_schemas:
             result = _poll_enrichments_until_complete(
-                client, findall_id, enrichment_schemas, timeout, poll_interval, on_status
+                client, findall_id, enrichment_schemas, result, deadline, poll_interval, on_status
             )
 
     return result
