@@ -182,7 +182,59 @@ class TestParallelEnrich:
 
         assert "_basis" in result.result.columns
         basis_value = result.result["_basis"].to_list()[0]
-        assert basis_value == [{"field": "ceo_name", "reasoning": "test"}]
+        assert basis_value == [
+            {
+                "field": "ceo_name",
+                "reasoning": "test",
+                "citations": None,
+                "confidence": None,
+                "url": None,
+                "title": None,
+                "excerpts": None,
+            }
+        ]
+
+    def test_late_citations_survive_sparse_basis(self):
+        sparse = {"ceo_name": "A", "basis": [{"field": "ceo_name", "reasoning": "early"}]}
+        citation = {"url": "https://example.org", "excerpts": ["CEO B"]}
+        rich = {"field": "ceo_name", "reasoning": "late", "citations": [citation], "confidence": "high"}
+        df = pl.DataFrame({"company": range(1001)})
+
+        with mock.patch("parallel_web_tools.integrations.polars.enrich.enrich_batch") as batch:
+            batch.return_value = [sparse] * 1000 + [{"ceo_name": "B", "basis": [rich]}]
+            result = parallel_enrich(df, {"name": "company"}, ["CEO name"], include_basis=True)
+
+        last = result.result["_basis"].to_list()[-1][0]
+        assert last["citations"] == [citation]
+        assert last["confidence"] == "high"
+        assert result.result["company"].equals(df["company"])
+
+    @pytest.mark.parametrize("include_basis", [False, True])
+    def test_concat_empty_failed_and_populated_batches(self, include_basis):
+        df = pl.DataFrame({"company": ["A", "B", "C", "D"]})
+        fallback = {"url": "https://example.org", "title": "Profile", "excerpts": ["CEO D"]}
+        with mock.patch("parallel_web_tools.integrations.polars.enrich.enrich_batch") as batch:
+            batch.side_effect = [
+                [{"error": "unavailable"}],
+                [{"ceo_name": "B", "basis": []}],
+                [{"ceo_name": "C", "basis": [{"field": "ceo_name", "reasoning": "research"}]}],
+                [{"ceo_name": "D", "basis": [fallback]}],
+            ]
+            frames = [
+                parallel_enrich(part, {"name": "company"}, ["CEO name"], include_basis=include_basis).result
+                for part in [df.head(0), *df.iter_slices(1)]
+            ]
+
+        assert batch.call_count == 4
+        assert all(frame.schema == frames[-1].schema for frame in frames)
+        combined = pl.concat(frames)
+        assert combined["company"].to_list() == df["company"].to_list()
+        assert combined["ceo_name"].to_list() == [None, "B", "C", "D"]
+        if include_basis:
+            basis = combined["_basis"].to_list()
+            assert basis[:2] == [None, []]
+            assert basis[2][0]["reasoning"] == "research"
+            assert {key: basis[3][0][key] for key in fallback} == fallback
 
     def test_no_basis_when_disabled(self):
         """Should not include basis when include_basis=False."""
