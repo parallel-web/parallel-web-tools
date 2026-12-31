@@ -464,7 +464,7 @@ class TestRunFindall:
         mock_parallel_client.beta.findall.retrieve.return_value = _make_run(status="running", is_active=True)
 
         with mock.patch("parallel_web_tools.core.polling.time.sleep"):
-            with mock.patch("parallel_web_tools.core.polling.time.time") as mock_time:
+            with mock.patch("parallel_web_tools.core.polling.monotonic") as mock_time:
                 mock_time.side_effect = [0, 0, 5, 10, 15]
                 with pytest.raises(TimeoutError, match="timed out"):
                     run_findall("query", timeout=10, poll_interval=1)
@@ -607,7 +607,7 @@ class TestPollFindall:
         mock_parallel_client.beta.findall.retrieve.return_value = _make_run(status="running", is_active=True)
 
         with mock.patch("parallel_web_tools.core.polling.time.sleep"):
-            with mock.patch("parallel_web_tools.core.polling.time.time") as mock_time:
+            with mock.patch("parallel_web_tools.core.polling.monotonic") as mock_time:
                 mock_time.side_effect = [0, 0, 5, 10, 15]
                 with pytest.raises(TimeoutError, match="timed out"):
                     poll_findall("findall_abc123", timeout=10, poll_interval=1)

@@ -92,7 +92,7 @@ class TestPollUntilTimeout:
 
     def test_raises_timeout_error(self):
         with mock.patch("parallel_web_tools.core.polling.time.sleep"):
-            with mock.patch("parallel_web_tools.core.polling.time.time") as mock_time:
+            with mock.patch("parallel_web_tools.core.polling.monotonic") as mock_time:
                 mock_time.side_effect = [0, 0, 5, 10, 15]
 
                 with pytest.raises(TimeoutError, match="timed out"):
@@ -108,7 +108,7 @@ class TestPollUntilTimeout:
 
     def test_uses_custom_timeout_message(self):
         with mock.patch("parallel_web_tools.core.polling.time.sleep"):
-            with mock.patch("parallel_web_tools.core.polling.time.time") as mock_time:
+            with mock.patch("parallel_web_tools.core.polling.monotonic") as mock_time:
                 mock_time.side_effect = [0, 100]
 
                 with pytest.raises(TimeoutError, match="custom message here"):
@@ -255,3 +255,38 @@ class TestPollUntilCustomTerminalStatuses:
             )
 
         assert result == "got it"
+
+
+@pytest.mark.parametrize("elapsed, expected_sleep", [(0, 1), (0.75, 0.25), (2, None)])
+def test_poll_interval_never_extends_deadline(elapsed, expected_sleep):
+    clock = 0.0
+
+    def callback(_):
+        nonlocal clock
+        clock += elapsed
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    retrieve = mock.Mock(return_value="running")
+    with (
+        mock.patch("parallel_web_tools.core.polling.monotonic", side_effect=lambda: clock),
+        mock.patch("parallel_web_tools.core.polling.time.sleep", side_effect=advance) as sleep,
+        pytest.raises(TimeoutError, match="resume run_123"),
+    ):
+        poll_until(
+            retrieve=retrieve,
+            extract_status=lambda response: response,
+            fetch_result=lambda: None,
+            format_error=lambda response, status: status,
+            on_poll=callback,
+            timeout=1,
+            poll_interval=30,
+            timeout_message="resume run_123",
+        )
+    retrieve.assert_called_once()
+    if expected_sleep is None:
+        sleep.assert_not_called()
+    else:
+        sleep.assert_called_once_with(expected_sleep)
