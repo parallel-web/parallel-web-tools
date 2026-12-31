@@ -17,6 +17,9 @@ from parallel_web_tools.core.user_agent import ClientSource
 PLATFORM_BASE = "https://platform.parallel.ai"
 
 
+_MAX_RUNS_PER_REQUEST = 1000
+
+
 def build_output_schema(output_columns: list[str]) -> dict[str, Any]:
     """Build a JSON schema from output column descriptions."""
     properties = {}
@@ -122,13 +125,16 @@ def enrich_batch(
         previous_interaction_id: Interaction ID from a previous task to reuse as context.
 
     Returns:
-        List of result dictionaries in same order as inputs.
+        One result per input, in input order. Requests share a single task group.
+        If submission fails, confirmed runs are still collected and the remaining
+        rows contain errors with the group ID.
     """
     from parallel.types import JsonSchemaParam, RunInputParam, TaskSpecParam
 
     if not inputs:
         return []
 
+    submission_errors: list[dict[str, Any]] = []
     try:
         client = create_client(api_key, source)
         output_schema = build_output_schema(output_columns)
@@ -145,16 +151,38 @@ def enrich_batch(
                 entry["previous_interaction_id"] = previous_interaction_id
             return entry
 
-        run_inputs: list[RunInputParam] = [_make_run_input(inp) for inp in inputs]
-        response = client.task_group.add_runs(
-            taskgroup_id,
-            default_task_spec=task_spec,
-            inputs=run_inputs,
-        )
-        run_ids = response.run_ids
+        # The Task Group API caps each add_runs request, not the whole group.
+        # Insert keys in submission order, then fill them from the unordered stream.
+        results_by_id: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(inputs), _MAX_RUNS_PER_REQUEST):
+            batch = inputs[start : start + _MAX_RUNS_PER_REQUEST]
+            try:
+                response = client.task_group.add_runs(
+                    taskgroup_id,
+                    default_task_spec=task_spec,
+                    inputs=[_make_run_input(inp) for inp in batch],
+                )
+                ids = response.run_ids
+                if (
+                    len(ids) != len(batch)
+                    or len(set(ids)) != len(batch)
+                    or any(not key or key in results_by_id for key in ids)
+                ):
+                    raise ValueError("expected one unique run ID per input")
+            except Exception as exc:
+                # A failed request may have reached the service. Don't resubmit it or
+                # guess which rows were accepted from a partial response.
+                message = f"Failed to add runs to task group {taskgroup_id}: {exc}"
+                submission_errors = [{"error": message} for _ in batch]
+                submission_errors.extend(
+                    {"error": f"Row not submitted after an earlier failure in task group {taskgroup_id}"}
+                    for _ in range(start + len(batch), len(inputs))
+                )
+                break
+            results_by_id.update((key, {"error": "No result"}) for key in ids)
 
-        if not run_ids:
-            return [{"error": "Failed to add runs to task group"}] * len(inputs)
+        if not results_by_id:
+            return submission_errors
 
         # Poll for completion
         time.sleep(3)
@@ -164,18 +192,18 @@ def enrich_batch(
             status_counts = status.status.task_run_status_counts or {}
             completed = status_counts.get("completed", 0)
             failed = status_counts.get("failed", 0)
-            total = status.status.num_task_runs
-
-            if completed + failed >= total or not status.status.is_active:
+            # Status can briefly reflect only the earlier requests.
+            if status.status.num_task_runs >= len(results_by_id) and (
+                completed + failed >= status.status.num_task_runs or not status.status.is_active
+            ):
                 break
             time.sleep(poll_interval)
 
         # Collect results
-        results_by_id: dict[str, dict[str, Any]] = {}
         runs_stream = client.task_group.get_runs(taskgroup_id, include_input=True, include_output=True)
 
         for event in runs_stream:
-            if event.type == "task_run.state":
+            if event.type == "task_run.state" and event.run.run_id in results_by_id:
                 run_id = event.run.run_id
                 if content := getattr(event.output, "content", None):
                     result = _parse_content(content)
@@ -185,12 +213,12 @@ def enrich_batch(
                 elif event.run.error:
                     results_by_id[run_id] = {"error": str(event.run.error)}
 
-        return [results_by_id.get(run_id, {"error": "No result"}) for run_id in run_ids]
+        return list(results_by_id.values()) + submission_errors
 
     except Exception as e:
         logger = logging.getLogger(__name__)
         logger.exception(f"enrich_batch failed for {len(inputs)} inputs: {e}")
-        return [{"error": str(e)}] * len(inputs)
+        return [{"error": str(e)} for _ in range(len(inputs) - len(submission_errors))] + submission_errors
 
 
 def enrich_single(
