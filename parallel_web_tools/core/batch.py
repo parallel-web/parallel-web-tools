@@ -281,12 +281,15 @@ def create_task_group(
 
     # Add runs in batches
     batch_size = 100
+    # A lost acknowledgement can follow a successful write. Retrying inside
+    # the SDK would hide that ambiguity and could submit the same inputs twice.
+    submissions = client.with_options(max_retries=0).task_group
     confirmed_ids: set[str] = set()
     for i in range(0, len(input_data), batch_size):
         batch = input_data[i : i + batch_size]
         run_inputs: list[RunInputParam] = [_make_run_input(row) for row in batch]
         try:
-            response = client.task_group.add_runs(
+            response = submissions.add_runs(
                 taskgroup_id,
                 default_task_spec=task_spec,
                 inputs=run_inputs,

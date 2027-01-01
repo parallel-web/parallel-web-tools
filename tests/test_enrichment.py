@@ -802,7 +802,9 @@ class TestRunTasks:
         mock_client.task_group.create.return_value = mock.MagicMock(task_group_id="tgrp_123")
 
         # Mock add_runs
-        mock_client.task_group.add_runs.return_value = mock.MagicMock(run_ids=["run_1", "run_2"])
+        mock_client.with_options.return_value.task_group.add_runs.return_value = mock.MagicMock(
+            run_ids=["run_1", "run_2"]
+        )
 
         # Mock retrieve (status check) - return completed immediately
         mock_client.task_group.retrieve.return_value = mock.MagicMock(
@@ -856,7 +858,9 @@ class TestCreateTaskGroup:
 
         mock_client = mock.MagicMock()
         mock_client.task_group.create.return_value = mock.MagicMock(task_group_id="tgrp_abc")
-        mock_client.task_group.add_runs.return_value = mock.MagicMock(run_ids=["run_1", "run_2"])
+        mock_client.with_options.return_value.task_group.add_runs.return_value = mock.MagicMock(
+            run_ids=["run_1", "run_2"]
+        )
 
         with mock.patch("parallel_web_tools.core.batch.create_client", return_value=mock_client):
             result = create_task_group(
@@ -883,7 +887,7 @@ class TestCreateTaskGroup:
 
         mock_client = mock.MagicMock()
         mock_client.task_group.create.return_value = mock.MagicMock(task_group_id="tgrp_batch")
-        mock_client.task_group.add_runs.side_effect = [
+        mock_client.with_options.return_value.task_group.add_runs.side_effect = [
             SimpleNamespace(run_ids=[f"run_{i}" for i in range(start, min(start + 100, 250))])
             for start in (0, 100, 200)
         ]
@@ -894,7 +898,7 @@ class TestCreateTaskGroup:
             result = create_task_group(input_data, InputModel, OutputModel)
 
         # 250 items / 100 batch size = 3 calls
-        assert mock_client.task_group.add_runs.call_count == 3
+        assert mock_client.with_options.return_value.task_group.add_runs.call_count == 3
         assert result["num_runs"] == 250
 
 

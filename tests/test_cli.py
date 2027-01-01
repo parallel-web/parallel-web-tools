@@ -468,7 +468,7 @@ class TestEnrichRunCommand:
             clock.time.side_effect = [0, 0, 3601]
             group = client.return_value.task_group
             group.create.return_value.task_group_id = "tgrp_test"
-            group.add_runs.return_value.run_ids = ["run_a", "run_b"]
+            client.return_value.with_options.return_value.task_group.add_runs.return_value.run_ids = ["run_a", "run_b"]
             group.retrieve.return_value.status.is_active = True
             group.get_runs.return_value = [
                 mock.Mock(

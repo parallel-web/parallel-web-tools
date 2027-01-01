@@ -195,7 +195,9 @@ before retrying. The service may have accepted work even if the response was los
 In `--json` mode, the error includes `taskgroup_id` and three input counts.
 `confirmed` counts inputs in fully acknowledged batches, `unconfirmed` covers the
 entire batch in question, and `unsent` counts inputs the CLI never attempted.
-Confirmation does not imply completion.
+Confirmation does not imply completion. The CLI disables SDK retries when adding
+runs, including on transient failures, because a lost reply can hide a successful
+submission. Status checks retain their normal retry policy.
 
 ```bash
 # Let AI suggest what columns to add
