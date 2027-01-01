@@ -103,6 +103,41 @@ def _parallel_enrich_partition(
     return pd.Series(output)
 
 
+def _enrich_rows(
+    input_data: pd.Series,
+    output_columns: pd.Series,
+    *,
+    api_key: str,
+    processor: str,
+    timeout: int,
+    include_basis: bool,
+    overrides: pd.Series | None = None,
+) -> pd.Series:
+    # Spark batches rows by position, not by the values of the SQL arguments.
+    groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
+    for i, (item, columns) in enumerate(zip(input_data, output_columns, strict=True)):
+        if item is None:
+            continue
+        override = overrides.iat[i] if overrides is not None else None
+        tier = processor if pd.isna(override) or not override else override
+        fields = tuple(columns) if columns is not None else ()
+        groups.setdefault((tier, fields), []).append(i)
+
+    output: list[str | None] = [None] * len(input_data)
+    for (tier, fields), positions in groups.items():
+        results = _parallel_enrich_partition(
+            input_data_series=input_data.iloc[positions],
+            output_columns=list(fields),
+            api_key=api_key,
+            processor=tier,
+            timeout=timeout,
+            include_basis=include_basis,
+        )
+        for position, result in zip(positions, results, strict=True):
+            output[position] = result
+    return pd.Series(output, dtype=object)
+
+
 def create_parallel_enrich_udf(
     api_key: str | None = None,
     processor: str = "lite-fast",
@@ -131,22 +166,9 @@ def create_parallel_enrich_udf(
 
     @pandas_udf(StringType())
     def _enrich(input_data: pd.Series, output_columns: pd.Series) -> pd.Series:
-        """
-        Pandas UDF that processes all rows in the partition using Task Group API.
-
-        Args:
-            input_data: Series of input dictionaries (map type in Spark).
-            output_columns: Series of output column arrays (same value for all rows).
-
-        Returns:
-            Series of JSON strings with enrichment results.
-        """
-        # output_columns is the same for all rows, get from first row
-        cols = output_columns.iloc[0] if len(output_columns) > 0 else []
-
-        return _parallel_enrich_partition(
-            input_data_series=input_data,
-            output_columns=list(cols) if cols is not None else [],
+        return _enrich_rows(
+            input_data,
+            output_columns,
             api_key=key,
             processor=processor,
             timeout=timeout,
@@ -177,8 +199,13 @@ def register_parallel_udfs(
             ) as enriched
         ''')
 
-    The UDF uses pandas_udf with the Task Group API to process rows in batches,
-    chunked to a maximum of 1000 rows per task group.
+    Output columns may vary by row. The ``_with_processor`` variant accepts a third
+    argument that overrides the registered processor for that row. A null or
+    empty override uses the registered default.
+
+    Within each Arrow batch, rows with the same processor and ordered output
+    columns share task groups of up to 1000 rows. Many distinct combinations
+    will require more API calls.
 
     Args:
         spark: The SparkSession to register UDFs with.
@@ -228,16 +255,12 @@ def register_parallel_udfs(
     # Also register a version that allows processor override per call
     @pandas_udf(StringType())
     def _enrich_with_processor(input_data: pd.Series, output_columns: pd.Series, proc: pd.Series) -> pd.Series:
-        """Pandas UDF that allows processor override per partition."""
-        # Get processor from first row (same for all rows in partition)
-        proc_val = proc.iloc[0] if len(proc) > 0 and proc.iloc[0] else processor
-        cols = output_columns.iloc[0] if len(output_columns) > 0 else []
-
-        return _parallel_enrich_partition(
-            input_data_series=input_data,
-            output_columns=list(cols) if cols is not None else [],
+        return _enrich_rows(
+            input_data,
+            output_columns,
+            overrides=proc,
             api_key=key,
-            processor=proc_val,
+            processor=processor,
             timeout=timeout,
             include_basis=include_basis,
         )

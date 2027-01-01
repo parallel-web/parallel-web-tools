@@ -361,6 +361,50 @@ class TestCreateParallelEnrichUdf:
 class TestRegisterParallelUdfs:
     """Tests for the register_parallel_udfs function."""
 
+    def test_columns_follow_each_row(self):
+        from parallel_web_tools.integrations.spark.udf import create_parallel_enrich_udf
+
+        udf = create_parallel_enrich_udf(api_key="test-key")
+        inputs = pd.Series([None, {"id": 1}, {"id": 2}, {"id": 3}], index=[8, 7, 7, 1])
+        columns = pd.Series([["unused"], ["Revenue (2024)"], ["Revenue (2025)"], ["Revenue (2024)"]])
+
+        def echo(inputs, output_columns, **kwargs):
+            return [{**item, "field": output_columns[0]} for item in inputs]
+
+        with mock.patch("parallel_web_tools.integrations.spark.udf.enrich_batch", side_effect=echo) as batch:
+            result = udf.func(inputs, columns)
+
+        assert result.iloc[0] is None
+        assert [json.loads(value) for value in result.iloc[1:]] == [
+            {"id": 1, "field": "Revenue (2024)"},
+            {"id": 2, "field": "Revenue (2025)"},
+            {"id": 3, "field": "Revenue (2024)"},
+        ]
+        assert batch.call_count == 2
+
+    def test_processor_override_and_default_are_per_row(self):
+        from parallel_web_tools.integrations.spark.udf import register_parallel_udfs
+
+        spark = mock.MagicMock()
+        register_parallel_udfs(spark, api_key="test-key", processor="base", include_basis=True)
+        udf = dict(call.args for call in spark.udf.register.call_args_list)["parallel_enrich_with_processor"]
+        inputs = pd.Series([{"id": i} for i in range(5)])
+        columns = pd.Series([["A", "B"], ["A", "B"], ["B", "A"], ["A", "B"], ["A", "B"]])
+        processors = pd.Series(["pro", None, "pro", "", "base"])
+
+        def echo(inputs, output_columns, processor, include_basis, **kwargs):
+            assert include_basis
+            return [{"id": item["id"], "tier": processor, "fields": output_columns} for item in inputs]
+
+        with mock.patch("parallel_web_tools.integrations.spark.udf.enrich_batch", side_effect=echo) as batch:
+            result = udf.func(inputs, columns, processors)
+
+        assert [json.loads(value) for value in result] == [
+            {"id": i, "tier": tier, "fields": columns[i]}
+            for i, tier in enumerate(["pro", "base", "pro", "base", "base"])
+        ]
+        assert batch.call_count == 3
+
     def test_registers_main_udf(self):
         """Should register the main parallel_enrich UDF."""
         from parallel_web_tools.integrations.spark.udf import register_parallel_udfs
