@@ -79,6 +79,7 @@ from parallel_web_tools.core import (
     update_monitor,
     validate_memory_scope_key,
 )
+from parallel_web_tools.core.batch import TaskGroupSubmissionError
 from parallel_web_tools.core.deprecation import record_body_warnings
 from parallel_web_tools.core.service_types import UsageResponse
 
@@ -285,6 +286,12 @@ def _handle_error(
     In --json mode, outputs structured JSON to stdout. Otherwise, prints a
     Rich-formatted error message.
     """
+    submission = error if isinstance(error, TaskGroupSubmissionError) else None
+    if submission and isinstance(submission.__cause__, Exception):
+        # Keep the original API error type and authentication guidance.
+        error = submission.__cause__
+        if isinstance(error, TimeoutError):
+            exit_code = EXIT_TIMEOUT
     message = _extract_api_message(error)
     if _is_legacy_account_api_failure(error):
         message = (
@@ -296,8 +303,18 @@ def _handle_error(
     elif isinstance(error, ReauthenticationRequired):
         # Agents read exit code 3 as "run 'parallel-cli login' again".
         exit_code = EXIT_AUTH_ERROR
+    if submission and submission is not error:
+        message = f"{message} {submission}"
     if output_json:
-        error_data = {"error": {"message": message, "type": type(error).__name__}}
+        details: dict[str, Any] = {"message": message, "type": type(error).__name__}
+        if submission:
+            details.update(
+                taskgroup_id=submission.taskgroup_id,
+                confirmed=submission.confirmed,
+                unconfirmed=submission.unconfirmed,
+                unsent=submission.unsent,
+            )
+        error_data = {"error": details}
         print(json.dumps(error_data, indent=2))
     else:
         console.print(f"[bold red]{prefix}: {message}[/bold red]")

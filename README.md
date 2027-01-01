@@ -190,6 +190,15 @@ parallel-cli extract https://example.com --full-content --json
 
 ### 4. Enrich Data
 
+If submission stops after group creation, check `parallel-cli enrich status <taskgroup_id>`
+before retrying. The service may have accepted work even if the response was lost.
+In `--json` mode, the error includes `taskgroup_id` and three input counts.
+`confirmed` counts inputs in fully acknowledged batches, `unconfirmed` covers the
+entire batch in question, and `unsent` counts inputs the CLI never attempted.
+Confirmation does not imply completion. The CLI disables SDK retries when adding
+runs, including on transient failures, because a lost reply can hide a successful
+submission. Status checks retain their normal retry policy.
+
 ```bash
 # Let AI suggest what columns to add
 parallel-cli enrich suggest "Find the CEO and annual revenue" --json

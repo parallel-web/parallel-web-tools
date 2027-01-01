@@ -462,12 +462,13 @@ class TestEnrichRunCommand:
 
         # The group is still active when the wait budget expires. One row is already available.
         with (
-            mock.patch("parallel_web_tools.core.batch.create_task_group", return_value={"taskgroup_id": "tgrp_test"}),
             mock.patch("parallel_web_tools.core.batch.create_client") as client,
             mock.patch("parallel_web_tools.core.batch.time") as clock,
         ):
             clock.time.side_effect = [0, 0, 3601]
             group = client.return_value.task_group
+            group.create.return_value.task_group_id = "tgrp_test"
+            client.return_value.with_options.return_value.task_group.add_runs.return_value.run_ids = ["run_a", "run_b"]
             group.retrieve.return_value.status.is_active = True
             group.get_runs.return_value = [
                 mock.Mock(
