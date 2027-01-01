@@ -883,7 +883,10 @@ class TestCreateTaskGroup:
 
         mock_client = mock.MagicMock()
         mock_client.task_group.create.return_value = mock.MagicMock(task_group_id="tgrp_batch")
-        mock_client.task_group.add_runs.return_value = mock.MagicMock(run_ids=["r"] * 100)
+        mock_client.task_group.add_runs.side_effect = [
+            SimpleNamespace(run_ids=[f"run_{i}" for i in range(start, min(start + 100, 250))])
+            for start in (0, 100, 200)
+        ]
 
         input_data = [{"company": f"C{i}"} for i in range(250)]
 
@@ -892,7 +895,7 @@ class TestCreateTaskGroup:
 
         # 250 items / 100 batch size = 3 calls
         assert mock_client.task_group.add_runs.call_count == 3
-        assert result["num_runs"] == 300  # 3 * 100 from mock
+        assert result["num_runs"] == 250
 
 
 class TestGetTaskGroupStatus:

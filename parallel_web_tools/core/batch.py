@@ -217,6 +217,20 @@ def enrich_single(
     return results[0] if results else {"error": "No result"}
 
 
+class TaskGroupSubmissionError(RuntimeError):
+    """Submission stopped after group creation. The last request may have succeeded."""
+
+    def __init__(self, taskgroup_id: str, confirmed: int, unconfirmed: int, unsent: int):
+        self.taskgroup_id = taskgroup_id
+        self.confirmed = confirmed
+        self.unconfirmed = unconfirmed
+        self.unsent = unsent
+        super().__init__(
+            f"Submission stopped: {confirmed} inputs confirmed, {unconfirmed} unconfirmed, {unsent} unsent. "
+            f"Runs may still be active. Before retrying, check: parallel-cli enrich status {taskgroup_id}"
+        )
+
+
 def create_task_group(
     input_data: list[dict[str, Any]],
     InputModel,
@@ -237,6 +251,9 @@ def create_task_group(
 
     Returns:
         Dict with taskgroup_id, url, and num_runs.
+
+    Raises:
+        TaskGroupSubmissionError: A batch could not be confirmed after group creation.
     """
     from parallel.types import JsonSchemaParam, RunInputParam, TaskSpecParam
 
@@ -264,22 +281,36 @@ def create_task_group(
 
     # Add runs in batches
     batch_size = 100
-    total_created = 0
+    confirmed_ids: set[str] = set()
     for i in range(0, len(input_data), batch_size):
         batch = input_data[i : i + batch_size]
         run_inputs: list[RunInputParam] = [_make_run_input(row) for row in batch]
-        response = client.task_group.add_runs(
-            taskgroup_id,
-            default_task_spec=task_spec,
-            inputs=run_inputs,
-        )
-        total_created += len(response.run_ids)
-        logger.info(f"Processing {i + len(batch)} entities. Created {total_created} Tasks.")
+        try:
+            response = client.task_group.add_runs(
+                taskgroup_id,
+                default_task_spec=task_spec,
+                inputs=run_inputs,
+            )
+            ids = response.run_ids
+            if (
+                not isinstance(ids, list)
+                or len(ids) != len(batch)
+                or any(not isinstance(key, str) or not key.strip() for key in ids)
+                or len(set(ids)) != len(batch)
+                or not confirmed_ids.isdisjoint(ids)
+            ):
+                raise ValueError("Expected one unique run ID per input")
+        except Exception as exc:
+            # A missing acknowledgement does not mean the service rejected the batch.
+            raise TaskGroupSubmissionError(taskgroup_id, i, len(batch), len(input_data) - i - len(batch)) from exc
+
+        confirmed_ids.update(ids)
+        logger.info("Confirmed %d tasks.", len(confirmed_ids))
 
     return {
         "taskgroup_id": taskgroup_id,
         "url": f"{PLATFORM_BASE}/view/task-run-group/{taskgroup_id}",
-        "num_runs": total_created,
+        "num_runs": len(confirmed_ids),
     }
 
 
