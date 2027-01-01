@@ -11,7 +11,7 @@ LIVE_CASES = {
     "web": {"search", "extract", "fetch"},
     "decide": {"decide"},
     "research": {"research processors", "research run", "research status", "research poll"},
-    "enrich": {"enrich suggest", "enrich plan", "enrich run", "enrich status", "enrich poll"},
+    "enrich": {"enrich suggest", "enrich plan", "enrich run", "enrich status", "enrich poll", "enrich resume"},
     "findall": {
         "findall ingest",
         "findall entity-search",
@@ -213,6 +213,21 @@ def run_live(cli: Path, env: dict[str, str], cwd: Path, selected: list[str] | No
                 require(status.get("taskgroup_id") == gid and status.get("num_runs") == 1, "enrich status")
                 result = run(("enrich", "poll", gid, "--timeout", "120", "--poll-interval", "2", "--json"))
                 require(isinstance(result, list) and len(result) == 1 and result[0].get("output"), "enrich poll")
+                resumed = run(
+                    (
+                        "enrich",
+                        "resume",
+                        gid,
+                        "--expected",
+                        "1",
+                        "--checkpoint",
+                        "resume.db",
+                        "-o",
+                        "rows.json",
+                        "--json",
+                    )
+                )
+                require(resumed.get("num_runs") == 1 and (cwd / "rows.json").is_file(), "enrich resume")
             elif name == "findall":
                 fixtures = {case.name: case for case in findall_cases()}
                 require(run(fixtures["findall ingest"].args).get("entity_type"), "findall ingest")
