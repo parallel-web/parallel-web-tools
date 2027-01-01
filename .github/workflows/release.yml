@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +56,23 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Build binary
+        if: runner.os != 'macOS'
         run: uv run --no-sync python scripts/build.py --skip-deps
+
+      - name: Build macOS bundle before signing and packaging
+        if: runner.os == 'macOS'
+        run: uv run --no-sync pyinstaller --clean --noconfirm parallel-web-tools.spec
+
+      - name: Sign and notarize macOS archive
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/sign-macos.sh "${{ matrix.platform }}"
 
       - name: List build output
         shell: bash
@@ -85,8 +103,40 @@ jobs:
             dist/parallel-cli-${{ matrix.platform }}.zip.sha256
           retention-days: 1
 
-  release:
+  verify-macos:
     needs: build
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin-arm64
+          - os: macos-15-large
+            platform: darwin-x64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-${{ matrix.platform }}
+
+      - name: Verify the downloaded archive on a fresh Mac
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          archive="parallel-cli-${{ matrix.platform }}.zip"
+          echo "$(cat "$archive.sha256")  $archive" | shasum -a 256 -c -
+          unzip -q "$archive"
+          cli=parallel-cli/parallel-cli
+          lipo "$cli" -verify_arch "$(uname -m)"
+          codesign --verify --strict --check-notarization -R="notarized" "$cli"
+          signature=$(codesign -dv --verbose=2 "$cli" 2>&1)
+          grep -Fq "Authority=Developer ID Application:" <<< "$signature"
+          grep -Fx "TeamIdentifier=${APPLE_TEAM_ID:?}" <<< "$signature"
+          "$cli" --version
+
+  release:
+    needs: [build, verify-macos]
     runs-on: ubuntu-latest
 
     steps:
