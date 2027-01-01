@@ -34,6 +34,24 @@ if TYPE_CHECKING:
     PolarsEnrichmentResult = EnrichmentResult[pl.DataFrame]
 
 
+# Match both shapes emitted by core.batch.extract_basis. Inferring a struct from
+# the first rows can silently discard citations that appear later in the batch.
+_BASIS_DTYPE = pl.List(
+    pl.Struct(
+        {
+            "field": pl.String,
+            "citations": pl.List(pl.Struct({"url": pl.String, "excerpts": pl.List(pl.String)})),
+            "reasoning": pl.String,
+            "confidence": pl.String,
+            # Older responses can supply a source directly instead of field-level citations.
+            "url": pl.String,
+            "title": pl.String,
+            "excerpts": pl.List(pl.String),
+        }
+    )
+)
+
+
 def parallel_enrich(
     df: pl.DataFrame,
     input_columns: dict[str, str],
@@ -105,15 +123,6 @@ def parallel_enrich(
     if missing_cols:
         raise ValueError(f"Columns not found in DataFrame: {missing_cols}")
 
-    if df.is_empty():
-        return EnrichmentResult(
-            result=df,
-            success_count=0,
-            error_count=0,
-            errors=[],
-            elapsed_time=time.time() - start_time,
-        )
-
     # Convert DataFrame rows to list of input dicts
     inputs = []
     for row in df.iter_rows(named=True):
@@ -124,16 +133,18 @@ def parallel_enrich(
                 input_data[desc] = str(value)
         inputs.append(input_data)
 
-    # Call the shared enrichment function
-    results = enrich_batch(
-        inputs=inputs,
-        output_columns=output_columns,
-        api_key=api_key,
-        processor=processor,
-        timeout=timeout,
-        include_basis=include_basis,
-        source="polars",
-    )
+    # Empty batches still need the same output schema, without an API call.
+    results = []
+    if inputs:
+        results = enrich_batch(
+            inputs=inputs,
+            output_columns=output_columns,
+            api_key=api_key,
+            processor=processor,
+            timeout=timeout,
+            include_basis=include_basis,
+            source="polars",
+        )
 
     # Build output schema to get property names
     schema = build_output_schema(output_columns)
@@ -163,10 +174,11 @@ def parallel_enrich(
             if include_basis:
                 new_columns["_basis"].append(result.get("basis"))
 
-    # Add new columns to DataFrame
-    enriched_df = df.clone()
-    for col_name, values in new_columns.items():
-        enriched_df = enriched_df.with_columns(pl.Series(name=col_name, values=values))
+    # build_output_schema requests strings even if every row in a batch failed.
+    enriched_df = df.with_columns(
+        pl.Series(name, values, dtype=_BASIS_DTYPE if name == "_basis" else pl.String)
+        for name, values in new_columns.items()
+    )
 
     elapsed = time.time() - start_time
 

@@ -263,6 +263,12 @@ result = parallel_enrich_lazy(
 
 ### Large Dataset Processing
 
+Batches with the same input schema and enrichment options can be combined with
+`pl.concat`, even if a batch is empty or every row fails. Output fields have
+type `String`. With `include_basis=True`, `_basis` is a list of structs. Missing
+fields such as confidence or citations appear as null. A failed row has null
+basis, while a successful row without sources has an empty list.
+
 For large datasets, consider processing in batches:
 
 ```python
