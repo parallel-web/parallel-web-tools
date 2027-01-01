@@ -321,6 +321,7 @@ def enrich_cases() -> tuple[Case, ...]:
     }
     run_event = {
         "type": "task_run.state",
+        "event_id": "evt_smoke",
         "run": {"run_id": "trun_smoke", "status": "completed"},
         "input": {"input": input_row},
         "output": {"type": "json", "content": output_row, "basis": []},
@@ -409,6 +410,23 @@ def enrich_cases() -> tuple[Case, ...]:
                 ),
             ),
             [{"input": input_row, "output": output_row}],
+        ),
+        Case(
+            "enrich resume",
+            ("enrich", "resume", group, "--expected", "1", "--checkpoint", "resume.db", "-o", "rows.json", "--json"),
+            (
+                Exchange("GET", group_path, completed),
+                Exchange(
+                    "GET",
+                    f"{group_path}/runs",
+                    sse,
+                    query={"include_input": ["true"], "include_output": ["true"]},
+                    content_type="text/event-stream",
+                ),
+                Exchange("GET", group_path, completed),
+            ),
+            {"taskgroup_id": group, "num_runs": 1, "output": "rows.json"},
+            output_file="rows.json",
         ),
     )
 

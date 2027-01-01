@@ -2307,6 +2307,44 @@ def enrich_suggest(intent: str, source_columns: str | None, output_json: bool):
         _handle_error(e, output_json=output_json)
 
 
+@enrich.command(name="resume")
+@click.argument("taskgroup_id")
+@click.option("--expected", type=click.IntRange(min=1), required=True, help="Original number of inputs.")
+@click.option(
+    "--checkpoint",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="Private SQLite file containing unencrypted inputs and outputs. Reuse it to resume.",
+)
+@click.option(
+    "-o",
+    "--output",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="New JSON file for complete results in stream order.",
+)
+@click.option("--json", "output_json", is_flag=True, help="Print a JSON summary.")
+def enrich_resume(taskgroup_id: str, expected: int, checkpoint: Path, output: Path, output_json: bool):
+    """Download a completed group without submitting tasks.
+
+    After an interruption repeat the same command. Use enrich poll to inspect failed runs.
+    """
+    from parallel_web_tools.core.auth import create_client
+    from parallel_web_tools.core.resume import resume_results
+
+    try:
+        with create_client(source="cli") as client:
+            resume_results(client, taskgroup_id, checkpoint, expected=expected, output=output)
+    except FileExistsError as exc:
+        _handle_error(exc, output_json=output_json, exit_code=EXIT_BAD_INPUT)
+    except Exception as exc:
+        _handle_error(exc, output_json=output_json)
+    if output_json:
+        print(json.dumps({"taskgroup_id": taskgroup_id, "num_runs": expected, "output": str(output)}))
+    else:
+        click.echo(f"Saved {expected} results to {output}. Remove {checkpoint} when recovery is no longer needed.")
+
+
 @enrich.command(name="status")
 @click.argument("taskgroup_id")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")

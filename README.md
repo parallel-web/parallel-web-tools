@@ -13,6 +13,7 @@ CLI and data enrichment utilities for the [Parallel API](https://docs.parallel.a
 - **Web Search** - AI-powered search with domain filtering and date ranges
 - **Content Extraction** - Extract clean markdown from any URL
 - **Data Enrichment** - Enrich CSV, JSON, DuckDB, and BigQuery data with AI
+- **[Resumable downloads](docs/enrich-resume.md)** - Recover interrupted result downloads without submitting new tasks
 - **Follow-up Context** - Chain research and enrichment tasks using `--previous-interaction-id`
 - **Research Memory** - Recall, scope, evict, or clear saved Task, Monitor, and FindAll work
 - **AI-Assisted Planning** - Use natural language to define what data you want
@@ -97,6 +98,7 @@ parallel-cli
 │   ├── run                 # Run enrichment
 │   ├── status              # Check status of a task group
 │   ├── poll                # Poll until completion and collect results
+│   ├── resume              # Resume downloading a completed group to a new JSON file
 │   ├── plan                # Create YAML config
 │   ├── suggest             # AI suggests output columns
 │   └── deploy              # Deploy to cloud systems (requires pip install)
